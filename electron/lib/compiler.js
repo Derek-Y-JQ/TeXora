@@ -1415,6 +1415,21 @@ class Compiler {
         );
 
         if (pass === 1 && passNonFatal) {
+          if (
+            pass < plannedRuns &&
+            typeof options.onEarlyPdf === 'function' &&
+            !dviConverter &&
+            passResult.code === 0 &&
+            fs.existsSync(pdfPath)
+          ) {
+            try {
+              const st = fs.statSync(pdfPath);
+              if (st.size > 0 && st.mtimeMs >= Math.min(started, pass1Start) - 1500) {
+                const earlyPreview = await this.snapshotPdf(pdfPath);
+                options.onEarlyPdf({ previewPdf: earlyPreview, pdf: pdfPath, at: Date.now() });
+              }
+            } catch {}
+          }
           const minFreshMs = Math.min(started, pass1Start) - 1500;
           const auxPath = path.join(cache, jobname + '.aux');
           const auxText = await this._readSourceText(auxPath);
@@ -1446,21 +1461,44 @@ class Compiler {
               if (!bblExists || !savedBibSig || savedBibSig !== bibSig) {
                 const biber = this.tex.get('biber');
                 if (!biber) throw Error('未找到 Biber，无法生成参考文献');
-                send('build:log', { chunk: '\n— 参考文献（Biber）—\n' });
+                const cachedThinBiber = this._lookupCachedMacThinBiber(biber);
+                const biberExe = cachedThinBiber || biber;
+                send('build:log', { chunk: `\n— 参考文献（Biber${cachedThinBiber ? ' · macOS 单架构兼容模式' : ''}）—\n` });
                 const biberEnv = {
                   ...env,
                   BIBINPUTS: mergeSearchEnvVar(env.BIBINPUTS, [rootDir, projectRoot, cache]),
                   BSTINPUTS: mergeSearchEnvVar(env.BSTINPUTS, [rootDir, projectRoot, cache]),
                   TEXINPUTS: mergeSearchEnvVar(env.TEXINPUTS, [rootDir, projectRoot, cache])
                 };
-                const bib = await exec(
-                  biber,
+                let bib = await exec(
+                  biberExe,
                   ['--input-directory', rootDir, '--output-directory', cache, jobname],
                   runCwd,
                   'Biber',
                   biberEnv,
                   'bib'
                 );
+                if (
+                  !cachedThinBiber &&
+                  !bib.timedOut &&
+                  bib.code !== 0 &&
+                  /usage:\s*lipo\b|extracting\s+\w+\s+binary\s+with\s+lipo\s+failed/i.test(bib.output || '')
+                ) {
+                  const thinBiber = await this._resolveMacThinBiber(biber);
+                  if (thinBiber) {
+                    const prevStep = results[results.length - 1];
+                    if (prevStep) prevStep.recovered = true;
+                    send('build:log', { chunk: '\n— 检测到 macOS Xcode/lipo 与旧版 MacTeX Biber 兼容冲突，已自动提取单架构 Biber 重试 —\n' });
+                    bib = await exec(
+                      thinBiber,
+                      ['--input-directory', rootDir, '--output-directory', cache, jobname],
+                      runCwd,
+                      'Biber',
+                      biberEnv,
+                      'bib'
+                    );
+                  }
+                }
                 effectiveBib = 'biber';
                 bibRan = true;
                 if (bib.code !== 0 || bib.timedOut) {
@@ -2018,14 +2056,22 @@ class Compiler {
       let failedProblem = null;
       const preErrors = problems.filter((p) => p.severity === 'error');
       if (failedStep && (!partialOk || preErrors.length === 0)) {
+        const isMacBiberLipo = failedLabel === 'Biber' && /usage:\s*lipo\b|extracting\s+\w+\s+binary\s+with\s+lipo\s+failed/i.test(failedStep.detail || '');
         failedProblem = {
           severity: 'error',
           file: rootFile,
           line: 0,
           source: 'texora',
           message: failedStep.timedOut ? `${failedLabel} 编译超时` : `${failedLabel} 退出（${failedStep.code}）`,
-          detail: [failedStep.detail, failedLabel === 'Biber' && projectRc && !latexmk
-            ? '未检测到 latexmk。安装后，自动编译可读取项目的 latexmkrc。' : ''].filter(Boolean).join('\n')
+          detail: [
+            failedStep.detail,
+            isMacBiberLipo
+              ? '检测到 macOS Xcode 工具链与旧版 MacTeX Biber 存在 lipo 参数兼容冲突：请在终端执行 sudo tlmgr update --self && sudo tlmgr update biber（或用 TeX Live Utility 更新 biber）；若刚升级 Xcode，请先执行 sudo xcodebuild -license accept。'
+              : '',
+            failedLabel === 'Biber' && projectRc && !latexmk
+              ? '未检测到 latexmk。安装后，自动编译可读取项目的 latexmkrc。'
+              : ''
+          ].filter(Boolean).join('\n')
         };
         problems.unshift(failedProblem);
       }
@@ -2968,12 +3014,75 @@ class Compiler {
       for (const full of candidates) {
         try {
           const st = fs.statSync(full);
-          parts.push(`${name}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+          if (st.size <= 10 * 1024 * 1024) {
+            const buf = await fsp.readFile(full);
+            parts.push(`${name}:${st.size}:${crypto.createHash('sha1').update(buf).digest('hex')}`);
+          } else {
+            parts.push(`${name}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+          }
           break;
         } catch {}
       }
     }
     return crypto.createHash('sha1').update(parts.join('|')).digest('hex');
+  }
+
+  _macThinBiberTarget(biberExe, opts = {}) {
+    const platform = opts.platform || process.platform;
+    if (platform !== 'darwin' || !biberExe) return null;
+    try {
+      if (!fs.existsSync(biberExe)) return null;
+      const realBiber = fs.realpathSync(biberExe);
+      const st = fs.statSync(realBiber);
+      if (!st.isFile() || st.size === 0) return null;
+      const arch = (opts.arch || process.arch) === 'arm64' ? 'arm64' : 'x86_64';
+      const hash = crypto.createHash('sha1').update(`${realBiber}|${st.size}|${Math.trunc(st.mtimeMs)}`).digest('hex').slice(0, 12);
+      const base = this.fallbackCacheRoot || os.tmpdir();
+      return {
+        realBiber,
+        arch,
+        dir: path.join(base, 'biber-thin'),
+        target: path.join(base, 'biber-thin', `biber-${arch}-${hash}`)
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _lookupCachedMacThinBiber(biberExe, opts = {}) {
+    const info = this._macThinBiberTarget(biberExe, opts);
+    if (!info) return '';
+    try {
+      const st = fs.statSync(info.target);
+      if (st.isFile() && st.size > 0) return info.target;
+    } catch {}
+    return '';
+  }
+
+  async _resolveMacThinBiber(biberExe, opts = {}) {
+    const info = this._macThinBiberTarget(biberExe, opts);
+    if (!info) return '';
+    try {
+      const st = fs.statSync(info.target);
+      if (st.isFile() && st.size > 0) return info.target;
+    } catch {}
+    const lipoExe = opts.lipoExe || (fs.existsSync('/usr/bin/lipo') ? '/usr/bin/lipo' : 'lipo');
+    const tmp = `${info.target}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await fsp.mkdir(info.dir, { recursive: true });
+      const res = await this.execute(lipoExe, [info.realBiber, '-thin', info.arch, '-output', tmp], {
+        cwd: info.dir,
+        env: this.tex?.env || {},
+        timeout: 20000
+      });
+      if (res.code === 0 && fs.existsSync(tmp) && fs.statSync(tmp).size > 0) {
+        await fsp.chmod(tmp, 0o755);
+        await fsp.rename(tmp, info.target);
+        return info.target;
+      }
+    } catch {}
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    return '';
   }
 
   _collectPreambleDeps(preamble, rootDir, projectRoot) {

@@ -642,6 +642,21 @@ const {
     assert.equal(inv.file, `overleaf://${projectId}/sections/intro.tex`);
     assert.equal(inv.line, 7);
 
+    // Verify mirror manifest was written and cachedMirrorPdf is detected
+    assert.equal(fs.existsSync(path.join(mirrorDir, '.texora-mirror-manifest.json')), true, 'mirror manifest must be saved');
+    assert.equal(manager.state().cachedMirrorPdf, path.join(mirrorDir, '.latex_cache', 'main.pdf'));
+
+    // Warm reopen: binary fig.png should be reused from manifest without re-downloading!
+    let binaryDownloadsAfterReopen = 0;
+    const origRequest = mockSession.request;
+    mockSession.request = async (route) => {
+      if (route === `/project/${projectId}/file/${imgFileId}`) binaryDownloadsAfterReopen++;
+      return origRequest(route);
+    };
+    manager.mirrorReady = false;
+    await manager.syncMirror({ force: false });
+    assert.equal(binaryDownloadsAfterReopen, 0, 'warm incremental sync must reuse cached binary files without re-downloading');
+
     // Clean mirror cache
     const cleanRes = await manager.cleanLocalMirrorCache(false);
     assert.equal(cleanRes.ok, true);

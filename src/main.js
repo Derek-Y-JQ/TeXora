@@ -1123,6 +1123,10 @@ async function openOverleafLive(projectId, projectName = '') {
   ctx.sidebar.refreshAll(true);
   void refreshEnvDefs();
   await transition.finish();
+  if (initialCompileMode === 'local' && res.cachedMirrorPdf && ctx.state.previewMode !== 'markdown') {
+    void ctx.preview.openPdf(res.cachedMirrorPdf, { identity: ctx.state.project.rootFile, at: Date.now() });
+    ctx.preview.updateDocumentStatus('已加载上次本地镜像 PDF · 正在后台同步并重编…');
+  }
   if (res.rootFile && request === projectOpenRequest) {
     void runBuild({ background: true, retryOnThrottle: true });
   }
@@ -1252,6 +1256,22 @@ function onOverleafLiveEvent(event) {
   if (event.type === 'mirrorStatus') {
     ctx.state.overleafLive.mirrorReady = Boolean(event.ready);
     ctx.ribbon?.refresh?.();
+    return;
+  }
+  if (event.type === 'mirrorProgress') {
+    if (event.message && (ctx.state.build.running || buildPreparing)) {
+      setBuildStatus('building', event.message);
+    }
+    return;
+  }
+  if (event.type === 'mirrorPreview') {
+    if (previewSuspended || ctx.state.previewMode === 'markdown') return;
+    if (event.rootFile && event.rootFile !== ctx.state.project.rootFile) return;
+    if (event.previewPdf) {
+      ctx.state.externalPdf = '';
+      void ctx.preview.openPdf(event.previewPdf, { identity: ctx.state.project.rootFile, at: event.at || Date.now() });
+      ctx.preview.updateDocumentStatus('已展示初稿 · 正在完成参考文献与目录排版…');
+    }
     return;
   }
   if (event.type === 'chatMessage' || event.type === 'commentEvent') {

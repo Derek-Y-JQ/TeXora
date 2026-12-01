@@ -320,9 +320,55 @@ const { resolveOpenTarget } = require('../electron/lib/open-target');
     const r3 = await compiler.build({ file: mainFile, engine: 'pdflatex', ignoreProjectRc: true, fastIncremental: true, skipRootPdfCopy: true });
     assert.equal(r3.ok, true);
     assert.deepEqual(execCalls, ['pdflatex', 'bibtex', 'pdflatex']);
+    // Touch refs.bib with identical bytes (mtime changes, content unchanged) -> BibTeX still skipped!
+    execCalls.length = 0;
+    const oldBib = await fs.readFile(bibFile, 'utf8');
+    await fs.writeFile(bibFile, oldBib, 'utf8');
+    const r4 = await compiler.build({ file: mainFile, engine: 'pdflatex', ignoreProjectRc: true, fastIncremental: true, skipRootPdfCopy: true });
+    assert.equal(r4.ok, true);
+    assert.deepEqual(execCalls, ['pdflatex']);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
 }
 
-console.log('PASS asset-and-subfile: all 11 suites passed.');
+// 12. macOS Biber lipo auto-thinning cache helper
+{
+  const { Compiler } = require('../electron/lib/compiler');
+  await fs.mkdir(path.resolve('.tmp'), { recursive: true });
+  const root = await fs.mkdtemp(path.resolve('.tmp/test-mac-biber-'));
+  try {
+    const fakeBiber = path.join(root, 'biber');
+    await fs.writeFile(fakeBiber, 'universal-biber-stub');
+    const lipoCalls = [];
+    const compiler = new Compiler({
+      store: { get: (_k, d) => d },
+      project: { root, rootFile: path.join(root, 'main.tex'), revision: 1 },
+      tex: { get: () => '', env: {} },
+      fallbackCacheRoot: path.join(root, '.profile'),
+      send: () => {},
+      execute: async (exe, args) => {
+        lipoCalls.push({ exe, args });
+        const outIdx = args.indexOf('-output');
+        assert.ok(outIdx >= 0 && args[outIdx + 1], 'lipo must receive -output path');
+        assert.equal(args[1], '-thin');
+        assert.equal(args[2], 'arm64');
+        await fs.writeFile(args[outIdx + 1], 'thinned-arm64-biber');
+        return { code: 0, output: '' };
+      }
+    });
+    assert.equal(compiler._lookupCachedMacThinBiber(fakeBiber, { platform: 'darwin', arch: 'arm64' }), '');
+    const thin1 = await compiler._resolveMacThinBiber(fakeBiber, { platform: 'darwin', arch: 'arm64', lipoExe: 'lipo' });
+    assert.ok(thin1 && (await fs.stat(thin1)).size > 0);
+    assert.equal(lipoCalls.length, 1);
+    // Second lookup hits disk cache immediately without invoking lipo again
+    assert.equal(compiler._lookupCachedMacThinBiber(fakeBiber, { platform: 'darwin', arch: 'arm64' }), thin1);
+    const thin2 = await compiler._resolveMacThinBiber(fakeBiber, { platform: 'darwin', arch: 'arm64', lipoExe: 'lipo' });
+    assert.equal(thin2, thin1);
+    assert.equal(lipoCalls.length, 1);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+console.log('PASS asset-and-subfile: all 12 suites passed.');

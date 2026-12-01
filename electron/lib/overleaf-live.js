@@ -482,6 +482,7 @@ class OverleafLiveManager {
       imageName: this.project?.imageName || '',
       spellCheckLanguage: this.project?.spellCheckLanguage || '',
       mirrorReady: this.mirrorReady,
+      cachedMirrorPdf: this._findCachedMirrorPdf(),
       lastCompileSource: this.lastCompileSource,
       tree: this.tree,
       assets: this.assets,
@@ -920,6 +921,44 @@ class OverleafLiveManager {
     return null;
   }
 
+  _findCachedMirrorPdf() {
+    try {
+      const mirrorDir = this.getMirrorDir();
+      const rootRel = safeMirrorRel(this._normalizeRelPath(this.rootFile));
+      if (!mirrorDir || !rootRel) return '';
+      const jobname = path.basename(rootRel, path.extname(rootRel));
+      const cacheName = this.localCompilerOpts?.store?.get('build.cacheDir', '.latex_cache') || '.latex_cache';
+      const cacheDir = path.isAbsolute(cacheName) ? path.normalize(cacheName) : path.join(mirrorDir, cacheName);
+      const pdfPath = path.join(cacheDir, `${jobname}.pdf`);
+      if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 0) return pdfPath;
+    } catch {}
+    return '';
+  }
+
+  _mirrorManifestPath(mirrorDir = this.getMirrorDir()) {
+    return mirrorDir ? path.join(mirrorDir, '.texora-mirror-manifest.json') : '';
+  }
+
+  async _readMirrorManifest(mirrorDir = this.getMirrorDir()) {
+    const p = this._mirrorManifestPath(mirrorDir);
+    if (!p) return null;
+    try {
+      const data = JSON.parse(await fsp.readFile(p, 'utf8'));
+      if (data && data.version === 1 && data.files && typeof data.files === 'object') return data;
+    } catch {}
+    return null;
+  }
+
+  async _writeMirrorManifest(filesMap, mirrorDir = this.getMirrorDir()) {
+    const p = this._mirrorManifestPath(mirrorDir);
+    if (!p) return;
+    try {
+      const tmp = `${p}.${crypto.randomUUID()}.tmp`;
+      await fsp.writeFile(tmp, JSON.stringify({ version: 1, updatedAt: Date.now(), files: filesMap }), 'utf8');
+      await replaceFile(tmp, p);
+    } catch {}
+  }
+
   async _writeMirrorFile(rawRel, content) {
     const target = this._mirrorPathForRel(rawRel);
     if (!target) return false;
@@ -928,6 +967,41 @@ class OverleafLiveManager {
     await fsp.writeFile(tmp, content);
     await replaceFile(tmp, target);
     return true;
+  }
+
+  async _writeMirrorFileIfChanged(rawRel, content, existingMeta = null) {
+    const target = this._mirrorPathForRel(rawRel);
+    if (!target) return { ok: false, sha1: '', size: 0, wrote: false };
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ''), 'utf8');
+    const sha1 = crypto.createHash('sha1').update(buf).digest('hex');
+    try {
+      const st = await fsp.stat(target);
+      if (st.isFile() && st.size === buf.length) {
+        if (existingMeta?.sha1 === sha1) {
+          return { ok: true, sha1, size: buf.length, wrote: false };
+        }
+        const cur = await fsp.readFile(target);
+        if (cur.equals(buf)) {
+          return { ok: true, sha1, size: buf.length, wrote: false };
+        }
+      }
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+      const tmp = `${target}.${crypto.randomUUID()}.tmp`;
+      await fsp.writeFile(tmp, buf);
+      await replaceFile(tmp, target);
+      return { ok: true, sha1, size: buf.length, wrote: true };
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        await fsp.mkdir(path.dirname(target), { recursive: true });
+        const tmp = `${target}.${crypto.randomUUID()}.tmp`;
+        await fsp.writeFile(tmp, buf);
+        await replaceFile(tmp, target);
+        return { ok: true, sha1, size: buf.length, wrote: true };
+      }
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+      await fsp.writeFile(target, buf);
+      return { ok: true, sha1, size: buf.length, wrote: true };
+    }
   }
 
   async _removeMirrorFile(rawRel) {
@@ -942,7 +1016,7 @@ class OverleafLiveManager {
       try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
         const rel = prefix ? `${prefix}/${e.name}` : e.name;
-        if (e.name === '.latex_cache' || e.name === '.git') continue;
+        if (e.name === '.latex_cache' || e.name === '.git' || e.name === '.texora-mirror-manifest.json') continue;
         const full = path.join(dir, e.name);
         if (e.isDirectory()) {
           await walk(full, rel);
@@ -966,15 +1040,117 @@ class OverleafLiveManager {
 
     const runSync = async () => {
       await fsp.mkdir(mirrorDir, { recursive: true });
+      const prevManifest = await this._readMirrorManifest(mirrorDir);
+      const prevFiles = prevManifest?.files || {};
+      const nextManifestFiles = {};
       const validRels = new Set();
       let filesCount = 0;
-      let syncedViaZip = false;
+      let synced = false;
 
-      if (typeof this.session?.zip === 'function') {
+      const relToEntity = new Map();
+      for (const ent of this.pathToEntity.values()) {
+        if (ent.entityType !== 'doc' && ent.entityType !== 'file') continue;
+        const rel = safeMirrorRel(ent.rel);
+        if (rel) relToEntity.set(rel.toLowerCase(), { ent, rel });
+      }
+
+      // Fast path: Warm incremental sync (reuses cached binary figures & unchanged docs, skipping full ZIP download!)
+      const rootRelCheck = safeMirrorRel(this._normalizeRelPath(this.rootFile));
+      const rootExistsOnDisk = rootRelCheck ? fs.existsSync(this._mirrorPathForRel(rootRelCheck)) : false;
+      if (!force && prevManifest && rootExistsOnDisk && relToEntity.size > 0) {
+        const docsToFetch = [];
+        const filesToFetch = [];
+        const reusedFiles = [];
+
+        for (const [relLower, { ent, rel }] of relToEntity.entries()) {
+          const prevMeta = prevFiles[relLower];
+          const targetPath = this._mirrorPathForRel(rel);
+          if (ent.entityType === 'file') {
+            if (prevMeta?.id === ent.id && targetPath && fs.existsSync(targetPath)) {
+              reusedFiles.push({ relLower, rel, ent, prevMeta });
+            } else {
+              filesToFetch.push({ relLower, rel, ent, prevMeta });
+            }
+          } else if (ent.entityType === 'doc') {
+            if (!this.docs.has(ent.id)) {
+              docsToFetch.push({ relLower, rel, ent, prevMeta });
+            }
+          }
+        }
+
+        if (filesToFetch.length <= 15 && docsToFetch.length <= 45) {
+          this.emitToRenderer({
+            type: 'mirrorProgress',
+            phase: 'incremental',
+            message: `正在增量同步 Overleaf 镜像（检查 ${docsToFetch.length + filesToFetch.length} 项，复用 ${reusedFiles.length} 个缓存资源）…`
+          });
+          for (const item of reusedFiles) {
+            validRels.add(item.relLower);
+            nextManifestFiles[item.relLower] = item.prevMeta;
+            filesCount++;
+          }
+          let fetchErrors = 0;
+          const DOC_CONCURRENCY = 8;
+          for (let i = 0; i < docsToFetch.length; i += DOC_CONCURRENCY) {
+            const batch = docsToFetch.slice(i, i + DOC_CONCURRENCY);
+            await Promise.all(batch.map(async ({ relLower, rel, ent, prevMeta }) => {
+              try {
+                const text = await this._readDocTextForSearch(ent);
+                const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(String(text ?? ''), 'utf8'), prevMeta);
+                if (w.ok) {
+                  validRels.add(relLower);
+                  nextManifestFiles[relLower] = { id: ent.id, type: 'doc', sha1: w.sha1, size: w.size };
+                  filesCount++;
+                }
+              } catch {
+                fetchErrors++;
+              }
+            }));
+          }
+          const FILE_CONCURRENCY = 6;
+          for (let i = 0; i < filesToFetch.length; i += FILE_CONCURRENCY) {
+            const batch = filesToFetch.slice(i, i + FILE_CONCURRENCY);
+            await Promise.all(batch.map(async ({ relLower, rel, ent, prevMeta }) => {
+              if (typeof this.session?.request !== 'function') { fetchErrors++; return; }
+              try {
+                const res = await this.session.request(`/project/${this.projectId}/file/${ent.id}`);
+                const buf = Buffer.from(await res.arrayBuffer());
+                if (buf.length <= 64 * 1024 * 1024) {
+                  const w = await this._writeMirrorFileIfChanged(rel, buf, prevMeta);
+                  if (w.ok) {
+                    validRels.add(relLower);
+                    nextManifestFiles[relLower] = { id: ent.id, type: 'file', sha1: w.sha1, size: w.size };
+                    filesCount++;
+                  }
+                }
+              } catch {
+                fetchErrors++;
+              }
+            }));
+          }
+          if (fetchErrors === 0) synced = true;
+        }
+      }
+
+      // Cold path (or force sync): single ZIP download + parallel content-deduplicated extraction
+      if (!synced && typeof this.session?.zip === 'function') {
         try {
-          const buf = await this.session.zip(`/project/${this.projectId}/download/zip`);
+          this.emitToRenderer({ type: 'mirrorProgress', phase: 'downloading', message: '正在下载 Overleaf 项目镜像…' });
+          const buf = await this.session.zip(`/project/${this.projectId}/download/zip`, (p) => {
+            if (!p) return;
+            const pct = p.totalBytes ? Math.min(99, Math.round((p.receivedBytes / p.totalBytes) * 100)) : null;
+            const kb = Math.round((p.receivedBytes || 0) / 1024);
+            const msg = pct !== null
+              ? `正在下载 Overleaf 镜像 · ${pct}%`
+              : kb > 0
+                ? `正在下载 Overleaf 镜像 · ${kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb + ' KB'}`
+                : '正在等待 Overleaf 打包镜像…';
+            this.emitToRenderer({ type: 'mirrorProgress', phase: p.phase || 'downloading', message: msg });
+          });
+          this.emitToRenderer({ type: 'mirrorProgress', phase: 'extracting', message: '正在解压 Overleaf 本地镜像…' });
           const AdmZip = require('adm-zip');
           const zip = new AdmZip(buf);
+          const entries = [];
           let totalBytes = 0;
           for (const entry of zip.getEntries()) {
             if (entry.isDirectory) continue;
@@ -983,39 +1159,61 @@ class OverleafLiveManager {
             if (!rel) continue;
             totalBytes += entry.header.size;
             if (totalBytes > 256 * 1024 * 1024 || entry.header.size > 64 * 1024 * 1024) continue;
-            const data = entry.getData();
-            if (await this._writeMirrorFile(rel, data)) {
-              validRels.add(rel.toLowerCase());
-              filesCount++;
-            }
+            entries.push({ entry, rel, relLower: rel.toLowerCase() });
           }
-          syncedViaZip = true;
+          const WRITE_CONCURRENCY = 12;
+          for (let i = 0; i < entries.length; i += WRITE_CONCURRENCY) {
+            const batch = entries.slice(i, i + WRITE_CONCURRENCY);
+            await Promise.all(batch.map(async ({ entry, rel, relLower }) => {
+              const data = entry.getData();
+              const prevMeta = prevFiles[relLower];
+              const w = await this._writeMirrorFileIfChanged(rel, data, prevMeta);
+              if (w.ok) {
+                validRels.add(relLower);
+                const mapped = relToEntity.get(relLower)?.ent;
+                nextManifestFiles[relLower] = {
+                  id: mapped?.id || prevMeta?.id || '',
+                  type: mapped?.entityType || prevMeta?.type || '',
+                  sha1: w.sha1,
+                  size: w.size
+                };
+                filesCount++;
+              }
+            }));
+          }
+          synced = true;
         } catch {
-          syncedViaZip = false;
+          synced = false;
         }
       }
 
-      if (!syncedViaZip) {
-        const entities = [...this.pathToEntity.values()].filter((e) => e.entityType === 'doc' || e.entityType === 'file');
-        const CONCURRENCY = 4;
+      if (!synced) {
+        const entities = [...relToEntity.values()];
+        const CONCURRENCY = 6;
         for (let i = 0; i < entities.length; i += CONCURRENCY) {
           const batch = entities.slice(i, i + CONCURRENCY);
-          await Promise.all(batch.map(async (ent) => {
-            const rel = safeMirrorRel(ent.rel);
-            if (!rel) return;
+          await Promise.all(batch.map(async ({ ent, rel }) => {
+            const relLower = rel.toLowerCase();
+            const prevMeta = prevFiles[relLower];
             try {
               if (ent.entityType === 'doc') {
                 const text = await this._readDocTextForSearch(ent);
-                if (await this._writeMirrorFile(rel, Buffer.from(String(text ?? ''), 'utf8'))) {
-                  validRels.add(rel.toLowerCase());
+                const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(String(text ?? ''), 'utf8'), prevMeta);
+                if (w.ok) {
+                  validRels.add(relLower);
+                  nextManifestFiles[relLower] = { id: ent.id, type: 'doc', sha1: w.sha1, size: w.size };
                   filesCount++;
                 }
               } else if (ent.entityType === 'file' && typeof this.session?.request === 'function') {
                 const res = await this.session.request(`/project/${this.projectId}/file/${ent.id}`);
                 const buf = Buffer.from(await res.arrayBuffer());
-                if (buf.length <= 64 * 1024 * 1024 && await this._writeMirrorFile(rel, buf)) {
-                  validRels.add(rel.toLowerCase());
-                  filesCount++;
+                if (buf.length <= 64 * 1024 * 1024) {
+                  const w = await this._writeMirrorFileIfChanged(rel, buf, prevMeta);
+                  if (w.ok) {
+                    validRels.add(relLower);
+                    nextManifestFiles[relLower] = { id: ent.id, type: 'file', sha1: w.sha1, size: w.size };
+                    filesCount++;
+                  }
                 }
               }
             } catch {}
@@ -1029,15 +1227,19 @@ class OverleafLiveManager {
         const ent = this.idToEntity.get(docId);
         const rel = safeMirrorRel(ent?.rel || '');
         if (!rel) continue;
+        const relLower = rel.toLowerCase();
         const text = String(client.text ?? '');
-        if (await this._writeMirrorFile(rel, Buffer.from(text, 'utf8'))) {
-          validRels.add(rel.toLowerCase());
+        const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(text, 'utf8'), nextManifestFiles[relLower] || prevFiles[relLower]);
+        if (w.ok) {
+          validRels.add(relLower);
+          nextManifestFiles[relLower] = { id: ent.id, type: 'doc', sha1: w.sha1, size: w.size };
           this._mirrorWrittenText.set(docId, text);
         }
       }
 
       if (validRels.size > 0) {
         await this._pruneMirrorStale(mirrorDir, validRels);
+        await this._writeMirrorManifest(nextManifestFiles, mirrorDir);
       }
 
       this._mirrorDirtyDocs.clear();
@@ -1190,7 +1392,16 @@ class OverleafLiveManager {
       background: Boolean(background),
       ignoreProjectRc: true,
       fastIncremental: true,
-      skipRootPdfCopy: true
+      skipRootPdfCopy: true,
+      onEarlyPdf: ({ previewPdf, at }) => {
+        this.emitToRenderer({
+          type: 'mirrorPreview',
+          rootFile: this.rootFile,
+          previewPdf,
+          at,
+          early: true
+        });
+      }
     });
 
     if (res?.cancelled || res?.queued || res?.needsProjectBuild) return res;
@@ -1983,6 +2194,10 @@ class OverleafLiveManager {
       const snapshot = this.state();
       this.emitToRenderer({ type: 'status', status: 'connected', projectId: this.projectId, name: snapshot.name });
       this._connectDeferred?.resolve(snapshot);
+      // Prefetch local mirror immediately in background while UI opens main.tex & plays transition
+      if (this.localCompilerOpts && this.localCompilerOpts.store?.get('build.overleafCompileMode', 'local') !== 'cloud' && this.getMirrorDir()) {
+        void this.syncMirror({ force: false }).catch(() => {});
+      }
       // Fetch initial connected collaborators in background
       void this._requestBridge('getConnectedUsers', {}, 8000).then((users) => {
         if (!Array.isArray(users)) return;
