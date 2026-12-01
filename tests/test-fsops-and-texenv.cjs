@@ -109,11 +109,12 @@ async function testFsops() {
       assert.equal(encoding.detectAndDecode(rawNoBom).bom, false);
 
       // utf-16le (BOM=true) -> gb18030 -> utf-8 must NOT leak phantom BOM
+      const encKey = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
       const chainBom = path.join(root, 'chain_bom.tex');
       await encoding.writeTextFile(chainBom, '链式转换测试\n', { encoding: 'utf-16le', bom: true });
       await svc.read(chainBom);
       await svc.write(chainBom, '转为 GB18030 测试\n', { encoding: 'gb18030' });
-      assert.equal(svc.fileEncodings.get(path.resolve(chainBom)).bom, false);
+      assert.equal(svc.fileEncodings.get(encKey(chainBom)).bom, false);
       await svc.write(chainBom, '再转为 UTF-8 测试\n', { encoding: 'utf-8' });
       const rawChain = fs.readFileSync(chainBom);
       assert.equal(encoding.detectAndDecode(rawChain).bom, false);
@@ -155,7 +156,7 @@ async function testFsops() {
       const rdEol = await svc.read(eolFile);
       assert.equal(rdEol.eol, 'CRLF');
       await svc.write(eolFile, 'line1\nline2\n');
-      assert.equal(svc.fileEncodings.get(path.resolve(eolFile)).eol, 'LF');
+      assert.equal(svc.fileEncodings.get(encKey(eolFile)).eol, 'LF');
 
       // rename / moveInto / remove maintain fileEncodings cleanly
       const gbk2 = path.join(root, 'gbk_move.tex');
@@ -169,7 +170,7 @@ async function testFsops() {
       await svc.write(moved, '中文移动目录后写回');
       assert.equal(encoding.detectAndDecode(fs.readFileSync(moved), { defaultLocale: 'zh-CN' }).encoding, 'gb18030');
       await svc.remove(moved);
-      assert.equal(svc.fileEncodings.has(path.resolve(moved)), false);
+      assert.equal(svc.fileEncodings.has(encKey(moved)), false);
     } finally {
       svc.close();
     }
@@ -710,51 +711,60 @@ async function testTexEnv() {
 
   const tmp = makeTempDir('texora-texenv-');
   try {
-    // 5. info() + distro isolation + external tools
-    const tlBin = path.join(tmp, 'texlive', '2025', 'bin', 'x86_64-linux');
+    // 5. info() + distro isolation + external tools (uses host platform conventions so real temp paths work on Windows & POSIX)
+    const hostPlatform = process.platform;
+    const isHostWin = hostPlatform === 'win32';
+    const hostDelim = isHostWin ? ';' : ':';
+    const hostBin = (name) => (isHostWin ? (name === 'tlmgr' ? 'tlmgr.bat' : `${name}.exe`) : name);
+    const tlBin = path.join(tmp, 'texlive', '2025', 'bin', isHostWin ? 'windows' : 'x86_64-linux');
     const extBin = path.join(tmp, 'ext-bin');
+    const extraPathDir = isHostWin ? 'C:\\extra\\texbin' : '/extra/texbin';
+    const macroDir = isHostWin ? 'C:\\my\\macros\\' : '/my/macros//';
+    const bibDir = isHostWin ? 'C:\\my\\bibs' : '/my/bibs';
+    const bstDir = isHostWin ? 'C:\\my\\bst' : '/my/bst';
+    const texmfHome = isHostWin ? 'C:\\Users\\u\\texmf' : '/home/u/texmf';
     fs.mkdirSync(tlBin, { recursive: true });
     fs.mkdirSync(extBin, { recursive: true });
     for (const f of ['xelatex', 'latex', 'tlmgr', 'makeindex', 'makeglossaries', 'makeglossaries-lite', 'xindy', 'bibtex8', 'dvipdfmx']) {
-      fs.writeFileSync(path.join(tlBin, f), '#!/bin/sh\n');
+      fs.writeFileSync(path.join(tlBin, hostBin(f)), isHostWin ? '' : '#!/bin/sh\n');
     }
     for (const f of ['mpm', 'dvips', 'perl', 'ps2pdf']) {
-      fs.writeFileSync(path.join(extBin, f), '#!/bin/sh\n');
+      fs.writeFileSync(path.join(extBin, hostBin(f)), isHostWin ? '' : '#!/bin/sh\n');
     }
     const store = makeMockStore({
       'tex.binPath': tlBin,
-      'tex.extraPath': '/extra/texbin',
-      'tex.texinputs': '/my/macros//',
-      'tex.bibinputs': '/my/bibs',
-      'tex.bstinputs': '/my/bst',
+      'tex.extraPath': extraPathDir,
+      'tex.texinputs': macroDir,
+      'tex.bibinputs': bibDir,
+      'tex.bstinputs': bstDir,
       'build.miktexAutoInstall': 'always',
       'build.autoInstallMissing': 'ask'
     });
     const env = new TexEnv(store, tmp, {
-      platform: 'linux',
-      env: { PATH: extBin, TEXMFHOME: '/home/u/texmf' },
+      platform: hostPlatform,
+      env: { PATH: extBin, TEXMFHOME: texmfHome },
       candidateDirs: () => []
     });
     const info = env.detect();
     assert.equal(info.distro, 'texlive');
     assert.equal(info.engines.xelatex, true);
     assert.equal(info.engines.latex, true);
-    assert.equal(info.tools.makeindex, path.join(tlBin, 'makeindex'));
-    assert.equal(info.tools.makeglossariesLite, path.join(tlBin, 'makeglossaries-lite'));
-    assert.equal(info.tools.dvipdfmx, path.join(tlBin, 'dvipdfmx'));
+    assert.equal(info.tools.makeindex, path.join(tlBin, hostBin('makeindex')));
+    assert.equal(info.tools.makeglossariesLite, path.join(tlBin, hostBin('makeglossaries-lite')));
+    assert.equal(info.tools.dvipdfmx, path.join(tlBin, hostBin('dvipdfmx')));
     // Distro isolation: mpm & dvips from extBin MUST NOT leak in
     assert.equal(env.get('mpm'), '');
     assert.equal(env.get('dvips'), '');
     // External tools perl & ps2pdf ARE found from extBin
-    assert.equal(env.get('perl'), path.join(extBin, 'perl'));
-    assert.equal(env.get('ps2pdf'), path.join(extBin, 'ps2pdf'));
+    assert.equal(env.get('perl'), path.join(extBin, hostBin('perl')));
+    assert.equal(env.get('ps2pdf'), path.join(extBin, hostBin('ps2pdf')));
 
     // _buildEnv & refreshEnv
-    assert.equal(env.env.TEXINPUTS, '/my/macros//:');
-    assert.equal(env.env.BIBINPUTS, '/my/bibs:');
-    assert.equal(env.env.BSTINPUTS, '/my/bst:');
-    assert.equal(env.env.TEXMFHOME, '/home/u/texmf');
-    assert.equal(env.env.PATH.startsWith(`${tlBin}:/extra/texbin:`), true);
+    assert.equal(env.env.TEXINPUTS, `${macroDir}${hostDelim}`);
+    assert.equal(env.env.BIBINPUTS, `${bibDir}${hostDelim}`);
+    assert.equal(env.env.BSTINPUTS, `${bstDir}${hostDelim}`);
+    assert.equal(env.env.TEXMFHOME, texmfHome);
+    assert.equal(env.env.PATH.startsWith(`${tlBin}${hostDelim}${extraPathDir}${hostDelim}`), true);
     assert.equal(env.env.MIKTEX_AUTOINSTALL, '1');
 
     store.set('build.miktexAutoInstall', 'follow');
@@ -775,7 +785,7 @@ async function testTexEnv() {
     env.refreshEnv();
     assert.equal(env.env.MIKTEX_AUTOINSTALL, '1');
 
-    // 6. Windows tlperl, ps2pdf.bat, tlmgr.exe detection simulated on Linux
+    // 6. Windows tlperl, ps2pdf.bat, tlmgr.exe detection
     const winTlBin = path.join(tmp, 'win-texlive', '2025', 'bin', 'windows');
     const winTlPerl = path.join(tmp, 'win-texlive', '2025', 'tlpkg', 'tlperl', 'bin');
     fs.mkdirSync(winTlBin, { recursive: true });
@@ -801,15 +811,15 @@ async function testTexEnv() {
     const fallbackPerlDir = path.join(tmp, 'fallback-usr-bin');
     fs.mkdirSync(userPerlDir, { recursive: true });
     fs.mkdirSync(fallbackPerlDir, { recursive: true });
-    fs.writeFileSync(path.join(userPerlDir, 'perl'), '#!/bin/sh\n');
-    fs.writeFileSync(path.join(fallbackPerlDir, 'perl'), '#!/bin/sh\n');
+    fs.writeFileSync(path.join(userPerlDir, hostBin('perl')), isHostWin ? '' : '#!/bin/sh\n');
+    fs.writeFileSync(path.join(fallbackPerlDir, hostBin('perl')), isHostWin ? '' : '#!/bin/sh\n');
     const precEnv = new TexEnv(makeMockStore({ 'tex.binPath': tlBin }), tmp, {
-      platform: 'linux',
+      platform: hostPlatform,
       env: { PATH: userPerlDir },
       candidateDirs: () => [fallbackPerlDir]
     });
     precEnv.detect();
-    assert.equal(precEnv.get('perl'), path.join(userPerlDir, 'perl'));
+    assert.equal(precEnv.get('perl'), path.join(userPerlDir, hostBin('perl')));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
