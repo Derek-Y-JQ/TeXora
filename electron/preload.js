@@ -164,8 +164,8 @@ const api = {
   },
 
   fs: {
-    read: (file) => invoke('fs:read', file),
-    write: (file, text) => invoke('fs:write', file, text),
+    read: (file, opts) => invoke('fs:read', file, opts),
+    write: (file, text, opts) => invoke('fs:write', file, text, opts),
     stat: (file) => invoke('fs:stat', file),
     createFile: (dir, name, content) => invoke('fs:createFile', dir, name, content),
     createDir: (dir, name) => invoke('fs:createDir', dir, name),
@@ -190,6 +190,7 @@ const api = {
     last: () => invoke('build:last'),
     existing: () => invoke('build:existing'),
     state: () => invoke('build:state'),
+    trustShellEscape: (root) => invoke('build:trustShellEscape', root),
     onStatus: (cb) => on('build:status', cb),
     onLog: (cb) => on('build:log', cb),
     onDone: (cb) => on('build:done', cb)

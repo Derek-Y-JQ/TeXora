@@ -21,10 +21,11 @@ const files = {
 const ordered = await projectOutline('C:\\p\\main.tex', async file => files[file]);
 assert.deepEqual(ordered.map(item => item.title), ['Opening', 'First included', 'Nested', 'Middle', 'Last included', 'End']);
 assert.equal(ordered[1].file, 'C:\\p\\z.tex');
-const paper = await projectOutline(path.resolve('samples/paper/main.tex'), async file => fs.promises.readFile(file, 'utf8').catch(() => ''));
-const rel = [...new Set(paper.map(item => item.rel))];
-assert.ok(rel.indexOf('sections/introduction.tex') < rel.indexOf('sections/analysis.tex'));
-assert.ok(rel.indexOf('sections/analysis.tex') < rel.indexOf('sections/conclusion.tex'));
+const demo = await projectOutline(path.resolve('samples/demo/main.tex'), async file => fs.promises.readFile(file, 'utf8').catch(() => ''));
+const demoTitles = demo.map(item => item.title);
+const methodIdx = demo.findIndex(item => item.rel === 'sections/method.tex');
+assert.ok(methodIdx > demoTitles.indexOf('引言'), 'included sections/method.tex should appear after 引言');
+assert.ok(methodIdx < demoTitles.indexOf('主要结果'), 'included sections/method.tex should appear before 主要结果');
 for (const [before, after] of [['one old word\nunchanged line','one new word\nunchanged line'], ['中文旧内容','中文新内容'], ['<script>','<safe>'], ['', 'added'], ['removed',''], ['same','same'], ['a\n'.repeat(3000)+'old','a\n'.repeat(3000)+'new']]) {
   const pieces = textDiff(before, after);
   assert.equal(pieces.filter(p => p.type !== 'insert').map(p => p.text).join(''), before);

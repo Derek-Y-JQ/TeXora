@@ -401,7 +401,7 @@ export class Sidebar {
         this.renderTree();
         ctx.cmd('status.refresh');
       } });
-      items.push({ label: isLive ? '云端编译' : '编译此文件', icon: 'play', onClick: () => ctx.cmd('build.run', { file: path }) });
+      items.push({ label: isLive ? '云端编译' : '编译此文件', icon: 'play', onClick: () => ctx.cmd('build.run', { file: path, forceFile: true }) });
       items.push({ label: '复制文件名', icon: 'copy', onClick: () => copyText(baseName(path)) });
     }
     if (type === 'dir') {

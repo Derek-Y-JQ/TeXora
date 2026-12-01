@@ -5,7 +5,10 @@
 const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { isBinaryBuffer, detectAndDecode, detectEol, encodeText, readTextFile, normalizeEncoding } = require('./encoding');
+const { parseMagicComments, resolveMagicRoot, resolveMagicRootChain } = require('./magic-comments');
 
 const IGNORED_DIRS = new Set([
   'node_modules', '.git', '.svn', '.hg', 'dist', 'release', '.latex_cache', '.build',
@@ -37,6 +40,76 @@ function childPath(dir, name) {
   return full;
 }
 
+function projectRootKey(root) {
+  const normalized = path.resolve(String(root || '')).replace(/[\\/]+$/, '');
+  const canonical = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return crypto.createHash('sha1').update(canonical).digest('hex');
+}
+
+function stripLatexComments(text) {
+  if (!text) return '';
+  return String(text).split(/\r?\n/).map((line) => {
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] !== '%') continue;
+      let bs = 0;
+      for (let j = i - 1; j >= 0 && line[j] === '\\'; j--) bs++;
+      if (bs % 2 === 0) return line.slice(0, i);
+    }
+    return line;
+  }).join('\n');
+}
+
+function normFileKey(file) {
+  const resolved = path.resolve(file);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isInsideDir(file, dir) {
+  const absDir = path.resolve(dir);
+  const absFile = path.resolve(file);
+  const lexRel = path.relative(absDir, absFile);
+  if (!lexRel || lexRel === '..' || lexRel.startsWith('..' + path.sep) || path.isAbsolute(lexRel)) {
+    return false;
+  }
+  let realDir = absDir;
+  try {
+    realDir = fs.realpathSync(absDir);
+  } catch {}
+  let realFile = '';
+  try {
+    realFile = fs.realpathSync(absFile);
+  } catch {
+    try {
+      if (fs.lstatSync(absFile).isSymbolicLink()) return false;
+    } catch {}
+    let cur = path.dirname(absFile);
+    let tail = path.basename(absFile);
+    while (cur && cur !== path.dirname(cur)) {
+      try {
+        realFile = path.join(fs.realpathSync(cur), tail);
+        break;
+      } catch {
+        tail = path.join(path.basename(cur), tail);
+        cur = path.dirname(cur);
+      }
+    }
+    if (!realFile) realFile = absFile;
+  }
+  const realRel = path.relative(realDir, realFile);
+  return Boolean(realRel && realRel !== '..' && !realRel.startsWith('..' + path.sep) && !path.isAbsolute(realRel));
+}
+
+function isValidProjectTexFile(file, dir) {
+  if (!file || !dir || !isInsideDir(file, dir)) return false;
+  try {
+    if (!fs.statSync(file).isFile()) return false;
+    const real = fs.realpathSync(file);
+    return /\.(tex|ltx)$/i.test(real);
+  } catch {
+    return false;
+  }
+}
+
 class ProjectService extends EventEmitter {
   constructor(store, appDir) {
     super();
@@ -46,6 +119,38 @@ class ProjectService extends EventEmitter {
     this.rootFile = '';
     this.watcher = null;
     this._pending = null;
+    this.fileEncodings = new Map();
+  }
+
+  _defaultLocale() {
+    const rawLang = this.store?.get?.('general.language', 'zh-CN');
+    return typeof rawLang === 'string' && rawLang.trim() ? rawLang : 'zh-CN';
+  }
+
+  _transferEncodingKey(src, dst) {
+    const srcKey = normFileKey(src);
+    const dstKey = normFileKey(dst);
+    if (srcKey === dstKey) return;
+    if (this.fileEncodings.has(srcKey)) {
+      this.fileEncodings.set(dstKey, this.fileEncodings.get(srcKey));
+      this.fileEncodings.delete(srcKey);
+    }
+    const prefix = srcKey + path.sep;
+    for (const [k, meta] of Array.from(this.fileEncodings.entries())) {
+      if (k.startsWith(prefix)) {
+        this.fileEncodings.delete(k);
+        this.fileEncodings.set(dstKey + k.slice(srcKey.length), meta);
+      }
+    }
+  }
+
+  _removeEncodingKey(target) {
+    const key = normFileKey(target);
+    this.fileEncodings.delete(key);
+    const prefix = key + path.sep;
+    for (const k of Array.from(this.fileEncodings.keys())) {
+      if (k.startsWith(prefix)) this.fileEncodings.delete(k);
+    }
   }
 
   recent() {
@@ -75,6 +180,7 @@ class ProjectService extends EventEmitter {
     const root = stat.isDirectory() ? rootPath : path.dirname(rootPath);
     const rootFile = await this.detectRootFile(root);
     if (this.revision !== revision) return { cancelled: true };
+    this.fileEncodings.clear();
     this.root = root;
     this.rootFile = rootFile;
     this.pushRecent(this.root);
@@ -86,6 +192,7 @@ class ProjectService extends EventEmitter {
   close() {
     this.revision = (this.revision || 0) + 1;
     this.stopWatch();
+    this.fileEncodings.clear();
     this.root = '';
     this.rootFile = '';
   }
@@ -100,13 +207,72 @@ class ProjectService extends EventEmitter {
     };
   }
 
-  async detectRootFile(root = this.root) {
-    if (this.store.get('build.autoDetectRoot', true) === false) return root === this.root ? this.rootFile || '' : '';
-    for (const name of ['main.tex', 'root.tex', 'thesis.tex', 'paper.tex', 'document.tex', 'master.tex', 'book.tex']) {
-      const file = path.join(root, name);
-      const head = await fsp.readFile(file, 'utf8').catch(() => '');
-      if (/\\documentclass/.test(head)) return file;
+  async detectRootFile(root = this.root, opts = {}) {
+    if (!root) return '';
+    root = path.resolve(root);
+    const defaultLocale = opts?.defaultLocale || this._defaultLocale();
+
+    // 1. Persisted per-project root override (SHA-1 keyed)
+    if (!opts?.ignorePersisted) {
+      const key = projectRootKey(root);
+      const rootMap = this.store?.get?.('project.rootFiles', null);
+      let persisted = rootMap && typeof rootMap === 'object' ? rootMap[key] : '';
+      if (typeof persisted !== 'string' || !persisted.trim()) {
+        const direct = this.store?.get?.(`project.rootFiles.${key}`, '');
+        persisted = typeof direct === 'string' ? direct : '';
+      }
+      if (typeof persisted === 'string' && persisted.trim()) {
+        const cand = path.isAbsolute(persisted) ? path.resolve(persisted) : path.resolve(root, persisted);
+        if (isValidProjectTexFile(cand, root)) {
+          return cand;
+        }
+      }
     }
+
+    if (this.store?.get?.('build.autoDetectRoot', true) === false) return root === this.root ? this.rootFile || '' : '';
+
+    const inspectTex = async (file) => {
+      try {
+        const { text } = await readTextFile(file, { maxBytes: 65536, defaultLocale });
+        const magic = parseMagicComments(text);
+        const stripped = stripLatexComments(text);
+        const isSubfiles = /\\documentclass(?:\s*\[[^\]]*\])?\s*\{subfiles\}/.test(stripped);
+        const hasDocClass = /\\documentclass\b/.test(stripped);
+        const subMatch = stripped.match(/\\documentclass\s*\[([^\]]+)\]\s*\{subfiles\}/);
+        const subfilesTarget = subMatch ? subMatch[1].trim() : '';
+        const hasBeginDoc = /\\begin\s*\{document\}/.test(stripped);
+        const includeCount = (stripped.match(/\\(?:input|include|subfile)\b/g) || []).length;
+        return { file, magic, isSubfiles, hasDocClass, subfilesTarget, hasBeginDoc, includeCount };
+      } catch {
+        return null;
+      }
+    };
+
+    const readMagicHead = async (f) => {
+      if (!isValidProjectTexFile(f, root)) return '';
+      try {
+        return (await readTextFile(f, { maxBytes: 16384, defaultLocale })).text;
+      } catch {
+        return '';
+      }
+    };
+
+    const PREFERRED = ['main.tex', 'root.tex', 'thesis.tex', 'paper.tex', 'document.tex', 'master.tex', 'book.tex'];
+    for (const name of PREFERRED) {
+      const file = path.join(root, name);
+      if (!isValidProjectTexFile(file, root)) continue;
+      const info = await inspectTex(file);
+      if (info && info.hasDocClass && !info.isSubfiles) {
+        if (info.magic.root) {
+          const target = await resolveMagicRootChain(file, readMagicHead, 5);
+          if (target && isValidProjectTexFile(target, root) && normFileKey(target) !== normFileKey(file)) {
+            return target;
+          }
+        }
+        return file;
+      }
+    }
+
     const candidates = [];
     async function walk(dir, depth) {
       if (depth > 4) return;
@@ -123,42 +289,89 @@ class ProjectService extends EventEmitter {
           if (IGNORED_DIRS.has(e.name)) continue;
           await walk(full, depth + 1);
         } else if (/\.(tex|ltx)$/i.test(e.name)) {
-          candidates.push(full);
+          if (isValidProjectTexFile(full, root)) {
+            candidates.push({ file: full, depth });
+          }
         }
       }
     }
     await walk(root, 0);
-    const preferred = ['main.tex', 'root.tex', 'thesis.tex', 'paper.tex', 'document.tex', 'master.tex', 'book.tex'];
-    const withDocClass = [];
-    for (const file of candidates.slice(0, 80)) {
-      let head = '';
-      try {
-        const fh = await fsp.open(file, 'r');
-        const buf = Buffer.alloc(4096);
-        const { bytesRead } = await fh.read(buf, 0, 4096, 0);
-        await fh.close();
-        head = buf.subarray(0, bytesRead).toString('utf8');
-      } catch {
-        continue;
+
+    // Sort shallowest-first BEFORE slicing so deep subtrees never crowd out top-level files
+    candidates.sort((a, b) => (a.depth - b.depth) || a.file.localeCompare(b.file));
+    const sliced = candidates.slice(0, 120);
+
+    const rootVotes = new Map();
+    const addVote = (target) => {
+      const k = normFileKey(target);
+      const entry = rootVotes.get(k);
+      if (entry) entry.count += 1;
+      else rootVotes.set(k, { file: target, count: 1 });
+    };
+    const primaryRoots = [];
+    const subfileEntries = [];
+    const inspectedSet = new Set();
+
+    for (const { file, depth } of sliced) {
+      const info = await inspectTex(file);
+      if (!info) continue;
+      inspectedSet.add(normFileKey(file));
+
+      if (info.magic.root) {
+        const target = await resolveMagicRootChain(file, readMagicHead, 5);
+        if (target && isValidProjectTexFile(target, root)) {
+          addVote(target);
+        }
       }
-      if (/\\documentclass/.test(head)) {
-        withDocClass.push({ file, head });
+      if (info.subfilesTarget) {
+        const target = resolveMagicRoot(file, info.subfilesTarget);
+        if (target && isValidProjectTexFile(target, root)) {
+          addVote(target);
+        }
+      }
+
+      if (info.hasDocClass && !info.isSubfiles) {
+        primaryRoots.push({ ...info, depth });
+      } else if (info.isSubfiles) {
+        subfileEntries.push({ ...info, depth });
       }
     }
-    if (!withDocClass.length) {
-      const withSubfiles = candidates.find((c) => /subfiles/i.test(c));
-      return withSubfiles || candidates[0] || '';
+
+    // Ensure any magic-root / subfile target outside the 120-file slice is still inspected
+    for (const [k, { file: target }] of rootVotes.entries()) {
+      if (inspectedSet.has(k)) continue;
+      const info = await inspectTex(target);
+      if (!info) continue;
+      inspectedSet.add(k);
+      const relParts = path.relative(root, path.resolve(target)).split(path.sep);
+      const depth = Math.max(0, relParts.length - 1);
+      if (info.hasDocClass && !info.isSubfiles) {
+        primaryRoots.push({ ...info, depth });
+      } else if (info.isSubfiles) {
+        subfileEntries.push({ ...info, depth });
+      }
     }
-    for (const p of preferred) {
-      const hit = withDocClass.find((c) => path.basename(c.file).toLowerCase() === p);
-      if (hit) return hit.file;
+
+    if (primaryRoots.length > 0) {
+      const score = (c) => {
+        const votes = rootVotes.get(normFileKey(c.file))?.count || 0;
+        const prefIdx = PREFERRED.indexOf(path.basename(c.file).toLowerCase());
+        return votes * 60
+          + (prefIdx >= 0 ? (25 - prefIdx) : 0)
+          + (c.hasBeginDoc ? 20 : 0)
+          + Math.min(c.includeCount, 20) * 2
+          - c.depth * 40;
+      };
+      primaryRoots.sort((a, b) => (score(b) - score(a)) || (a.depth - b.depth) || a.file.localeCompare(b.file));
+      return primaryRoots[0].file;
     }
-    // prefer file containing \begin{document} and most \input
-    withDocClass.sort((a, b) => {
-      const score = (x) => (x.head.includes('\\begin{document}') ? 10 : 0) + (x.head.match(/\\input|\\include/g) || []).length;
-      return score(b) - score(a);
-    });
-    return withDocClass[0].file;
+
+    if (rootVotes.size > 0) {
+      const topVoted = Array.from(rootVotes.values()).sort((a, b) => (b.count - a.count) || a.file.localeCompare(b.file));
+      return topVoted[0].file;
+    }
+    if (subfileEntries.length > 0) return subfileEntries[0].file;
+    return candidates[0]?.file || '';
   }
 
   startWatch() {
@@ -242,20 +455,60 @@ class ProjectService extends EventEmitter {
     return nodes;
   }
 
-  async read(file) {
+  async read(file, opts = {}) {
     const full = path.isAbsolute(file) ? file : this.safePath(file);
     const buf = await fsp.readFile(full);
-    if (buf.includes(0) && !isTextFile(full)) return { binary: true, size: buf.length, path: full };
-    let text = buf.toString('utf8');
-    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    return { text, path: full, mtime: (await fsp.stat(full)).mtimeMs };
+    if (isBinaryBuffer(buf, full) && !isTextFile(full)) return { binary: true, size: buf.length, path: full };
+    const decoded = detectAndDecode(buf, {
+      hintEncoding: opts?.encoding || opts?.hintEncoding,
+      defaultLocale: opts?.defaultLocale || this._defaultLocale()
+    });
+    this.fileEncodings.set(normFileKey(full), {
+      encoding: decoded.encoding,
+      bom: decoded.bom,
+      eol: decoded.eol
+    });
+    const magic = /\.(tex|ltx)$/i.test(full) ? parseMagicComments(decoded.text) : null;
+    return {
+      text: decoded.text,
+      path: full,
+      mtime: (await fsp.stat(full)).mtimeMs,
+      encoding: decoded.encoding,
+      bom: decoded.bom,
+      eol: decoded.eol,
+      magic
+    };
   }
 
-  async write(file, text) {
+  async write(file, text, opts = {}) {
     const full = path.isAbsolute(file) ? file : this.safePath(file);
+    const key = normFileKey(full);
+    const prev = this.fileEncodings.get(key);
+    const reqEnc = opts?.encoding ? normalizeEncoding(opts.encoding) : '';
+    const encoding = reqEnc || prev?.encoding || 'utf-8';
+    const supportsBom = (enc) => enc === 'utf-8' || enc === 'utf-16le' || enc === 'utf-16be';
+    let bom;
+    if (opts?.bom !== undefined) {
+      bom = supportsBom(encoding) ? Boolean(opts.bom) : false;
+    } else if (reqEnc && reqEnc !== prev?.encoding) {
+      bom = reqEnc === 'utf-16le' || reqEnc === 'utf-16be';
+    } else {
+      bom = supportsBom(encoding) ? Boolean(prev?.bom) : false;
+    }
+    const content = String(text ?? '');
+    const encoded = encodeText(content, encoding, { bom });
+    const storedBom = supportsBom(encoded.encoding) ? bom : false;
+    const eol = content.includes('\n') ? detectEol(content) : (prev?.eol || 'LF');
     await fsp.mkdir(path.dirname(full), { recursive: true });
-    await fsp.writeFile(full, text, 'utf8');
-    return { path: full, mtime: (await fsp.stat(full)).mtimeMs };
+    await fsp.writeFile(full, encoded.buffer);
+    this.fileEncodings.set(key, {
+      encoding: encoded.encoding,
+      bom: storedBom,
+      eol
+    });
+    const res = { path: full, mtime: (await fsp.stat(full)).mtimeMs, encoding: encoded.encoding };
+    if (encoded.unencodableCount) res.unencodableCount = encoded.unencodableCount;
+    return res;
   }
 
   async createFile(targetDir, name, content = '') {
@@ -283,6 +536,7 @@ class ProjectService extends EventEmitter {
     const src = path.isAbsolute(from) ? from : this.safePath(from);
     const dst = childPath(path.dirname(src), to);
     await fsp.rename(src, dst);
+    this._transferEncodingKey(src, dst);
     return dst;
   }
 
@@ -293,6 +547,7 @@ class ProjectService extends EventEmitter {
     const dst = path.join(dir, path.basename(src));
     if (path.resolve(dst) === path.resolve(src)) return src;
     await fsp.rename(src, dst);
+    this._transferEncodingKey(src, dst);
     return dst;
   }
 
@@ -301,6 +556,7 @@ class ProjectService extends EventEmitter {
     const stat = await fsp.stat(full);
     if (stat.isDirectory()) await fsp.rm(full, { recursive: true, force: true });
     else await fsp.unlink(full);
+    this._removeEncodingKey(full);
     return true;
   }
 
@@ -319,8 +575,9 @@ class ProjectService extends EventEmitter {
 
   /** Recursively collect assets useful for completion / thumbnails. */
   async assets() {
-    if (!this.root) return { tex: [], images: [], bib: [], all: [] };
+    if (!this.root) return { tex: [], styles: [], images: [], bib: [], all: [] };
     const tex = [];
+    const styles = [];
     const images = [];
     const bib = [];
     const all = [];
@@ -339,15 +596,16 @@ class ProjectService extends EventEmitter {
         else {
           const rel = path.relative(this.root, full).split(path.sep).join('/');
           all.push(rel);
-          if (/\.(tex|ltx|sty|cls)$/i.test(e.name)) tex.push(rel);
+          if (/\.(tex|ltx)$/i.test(e.name)) tex.push(rel);
+          else if (/\.(sty|cls)$/i.test(e.name)) styles.push(rel);
           else if (isImageFile(full)) images.push(rel);
           else if (/\.bib$/i.test(e.name)) bib.push(rel);
         }
       }
     };
     await walk(this.root, 0);
-    return { tex, images, bib, all };
+    return { tex, styles, images, bib, all };
   }
 }
 
-module.exports = { ProjectService, isTextFile, isImageFile, IGNORED_DIRS };
+module.exports = { ProjectService, isTextFile, isImageFile, IGNORED_DIRS, projectRootKey, stripLatexComments };

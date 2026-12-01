@@ -10,8 +10,7 @@ import { definedEnvironmentNames, environmentOpening, matchingEnvironmentEnd } f
 import { renderLiveFormula } from './live-formula.js';
 import 'katex/dist/katex.min.css';
 import { mathAtOffset, mathDefinitions, previewEnvironmentAt } from './live-math.js';
-import * as monaco from 'monaco-editor/esm/vs/editor/editor.main';
-import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
+import * as monaco from './monaco.js';
 import { ctx } from './ctx.js';
 import { toggleFormat, formatContext } from './format-toggle.js';
 import { debounce, escapeHtml, icon, joinPath, dirName, baseName, relPath, extOf, openMenu } from './util.js';
@@ -21,8 +20,6 @@ import {
   COMMANDS, ENVIRONMENTS, SNIPPETS, ENUMITEM_OPTIONS, wrapCommandFor, splitLines,
   stripComment, detectBlocks, parseDocument
 } from './latex.js';
-
-self.MonacoEnvironment = { getWorker: () => new EditorWorker() };
 
 let langReady = false;
 

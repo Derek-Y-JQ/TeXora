@@ -35,21 +35,69 @@ function tmpFile(tag) {
   return path.join(tmpRoot, `${tag}-${process.pid}-${Date.now()}-${counter}.log`);
 }
 
+const LOCK_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const OPEN_RETRY_DELAYS = [25, 60, 120, 200];
+
+function isLockError(err) {
+  return Boolean(err && LOCK_ERROR_CODES.has(err.code));
+}
+
+async function openOutFile(preferredPath, opts = {}) {
+  const openSync = opts.openSync || fs.openSync;
+  const makeTmp = opts.makeTmp || (() => tmpFile('cmd'));
+  const delays = opts.delays || OPEN_RETRY_DELAYS;
+  const sleep = opts.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+
+  const target = preferredPath || makeTmp();
+  let lastErr;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      const fd = openSync(target, 'w');
+      return { fd, file: target, fellBack: false };
+    } catch (err) {
+      lastErr = err;
+      if (!isLockError(err)) throw err;
+      if (attempt < delays.length) await sleep(delays[attempt]);
+    }
+  }
+
+  // Still locked after backoff: fall back to a fresh unique tmpFile('cmd')
+  const fallback = makeTmp();
+  try {
+    const fd = openSync(fallback, 'w');
+    return { fd, file: fallback, fellBack: true, fallbackReason: lastErr };
+  } catch (fallbackErr) {
+    if (fallbackErr && fallbackErr.code === 'ENOENT') {
+      try { fs.mkdirSync(path.dirname(fallback), { recursive: true }); } catch {}
+      const fd = openSync(fallback, 'w');
+      return { fd, file: fallback, fellBack: true, fallbackReason: lastErr };
+    }
+    throw fallbackErr;
+  }
+}
+
 /**
  * Run a command, redirecting stdout+stderr into one file.
  * @returns {Promise<{code:number|null, signal:string|null, output:string, file:string, timedOut:boolean}>}
  */
-function run(exe, args, options = {}) {
+async function run(exe, args, options = {}) {
   const { cwd, env, timeout = 0, onChunk, onSpawn, input } = options;
-  const outFile = options.outFile || tmpFile('cmd');
+  const requestedFile = options.outFile || tmpFile('cmd');
+  let fd;
+  let outFile = requestedFile;
+  try {
+    const opened = await openOutFile(requestedFile, {
+      openSync: options._openSync,
+      makeTmp: options._makeTmp,
+      delays: options._openRetryDelays,
+      sleep: options._sleep
+    });
+    fd = opened.fd;
+    outFile = opened.file;
+  } catch (err) {
+    return { code: -1, signal: null, output: String(err), file: outFile, timedOut: false };
+  }
   return new Promise((resolve) => {
-    let fd;
-    try {
-      fd = fs.openSync(outFile, 'w');
-    } catch (err) {
-      resolve({ code: -1, signal: null, output: String(err), file: outFile, timedOut: false });
-      return;
-    }
     let child;
     try {
       const command=commandFor(exe,args);
@@ -75,11 +123,14 @@ function run(exe, args, options = {}) {
       try {
         const size = fs.statSync(outFile).size;
         if (size <= offset) return;
-        const fd2 = fs.openSync(outFile, 'r');
         const len = size - offset;
         const buf = Buffer.alloc(len);
-        fs.readSync(fd2, buf, 0, len, offset);
-        fs.closeSync(fd2);
+        const fd2 = fs.openSync(outFile, 'r');
+        try {
+          fs.readSync(fd2, buf, 0, len, offset);
+        } finally {
+          fs.closeSync(fd2);
+        }
         offset = size;
         const text = buf.toString('utf8');
         tail = (tail + text).slice(-200000);
@@ -93,15 +144,19 @@ function run(exe, args, options = {}) {
       killTree(child.pid);
     }, timeout) : null;
 
+    let finished = false;
     const done = (code, signal) => {
+      if (finished) return;
+      finished = true;
       clearInterval(timer);
       if (killTimer) clearTimeout(killTimer);
       flush();
       resolve({ code, signal, output: tail, file: outFile, timedOut });
     };
     child.on('error', (err) => {
-      if (onChunk) onChunk(`\n[spawn error] ${err.message}\n`);
-      tail += `\n[spawn error] ${err.message}\n`;
+      const msg = `\n[spawn error] ${err.message}\n`;
+      if (onChunk) { try { onChunk(msg); } catch {} }
+      tail += msg;
       done(-1, null);
     });
     child.on('close', (code, signal) => done(code, signal));
@@ -127,4 +182,4 @@ function killTree(pid) {
   }
 }
 
-module.exports = { run, capture, killTree, tmpRoot, commandFor };
+module.exports = { run, capture, killTree, tmpRoot, tmpFile, openOutFile, commandFor };

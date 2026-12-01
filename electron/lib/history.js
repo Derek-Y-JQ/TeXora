@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { readTextFile, writeTextFile } = require('./encoding');
 
 function hash(str) {
   return crypto.createHash('sha1').update(str).digest('hex').slice(0, 16);
@@ -117,11 +118,19 @@ class History {
     if (!item) return { ok: false, error: '快照不存在' };
     try {
       const content = fs.readFileSync(path.join(this.dir, id), 'utf8');
-      // snapshot the current state first so restore is undoable
-      const cur = await fsp.readFile(item.abs, 'utf8').catch(() => '');
+      // snapshot the current state first so restore is undoable (preserving original file encoding)
+      let cur = '';
+      let curEncoding = 'utf-8';
+      let curBom = false;
+      try {
+        const curDecoded = await readTextFile(item.abs);
+        cur = curDecoded.text;
+        curEncoding = curDecoded.encoding;
+        curBom = curDecoded.bom;
+      } catch {}
       this.snapshot(item.abs, cur, 'before-restore');
-      await fsp.writeFile(item.abs, content, 'utf8');
-      return { ok: true, file: item.abs, content };
+      await writeTextFile(item.abs, content, { encoding: curEncoding, bom: curBom });
+      return { ok: true, file: item.abs, content, encoding: curEncoding };
     } catch (err) {
       return { ok: false, error: err.message };
     }

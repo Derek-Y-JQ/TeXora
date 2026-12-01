@@ -1,7 +1,7 @@
 /** Capability checks follow the active installation, not an all-tools checklist. */
 export function texHealth(info={}){
   const tools=info.tools||{},engines=info.engines||{};
-  const canCompile=['xelatex','pdflatex','lualatex'].some(name=>!!engines[name]);
+  const canCompile=['xelatex','pdflatex','lualatex','latex'].some(name=>!!engines[name]);
   const manager=info.distro==='miktex'?'mpm':['texlive','tinytex'].includes(info.distro)?'tlmgr':'';
   const optional=[];
   for(const [name,label] of [['synctex','SyncTeX（双向定位）'],['chktex','ChkTeX（静态检查）'],['latexdiff','latexdiff（版本对比）'],['kpsewhich','kpsewhich（宏包路径查询）']])if(!tools[name])optional.push(label);

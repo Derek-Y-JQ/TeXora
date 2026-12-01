@@ -1094,6 +1094,9 @@ class OverleafLiveManager {
 
   _mapMirrorPathToVirtual(rawFile) {
     if (!rawFile) return this.rootFile;
+    if (String(rawFile).startsWith('overleaf://')) {
+      return this.resolveVirtualPath(rawFile);
+    }
     const mirrorDir = this.getMirrorDir();
     if (mirrorDir) {
       const resolvedBase = path.resolve(mirrorDir);
@@ -1102,6 +1105,14 @@ class OverleafLiveManager {
       if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
         return this.resolveVirtualPath(rel.split(path.sep).join('/'));
       }
+      try {
+        const realBase = fs.realpathSync(mirrorDir);
+        const realFile = fs.realpathSync(rawFile);
+        const realRel = path.relative(realBase, realFile);
+        if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel)) {
+          return this.resolveVirtualPath(realRel.split(path.sep).join('/'));
+        }
+      } catch {}
     }
     return this.resolveVirtualPath(rawFile);
   }
@@ -1110,6 +1121,12 @@ class OverleafLiveManager {
     if (!this.active) throw new Error('尚未连接 Overleaf 实时项目');
     const compiler = this._ensureMirrorCompiler();
     if (!compiler) throw new Error('本地编译器不可用');
+    const hasDviChain = () => Boolean(
+      compiler.tex &&
+      typeof compiler.tex.get === 'function' &&
+      compiler.tex.get('latex') &&
+      (compiler.tex.get('dvipdfmx') || compiler.tex.get('dvips'))
+    );
     const hasEngine = () => {
       if (!compiler.tex) return true;
       if (typeof compiler.tex.get === 'function') {
@@ -1117,7 +1134,8 @@ class OverleafLiveManager {
           compiler.tex.get('xelatex') ||
           compiler.tex.get('pdflatex') ||
           compiler.tex.get('lualatex') ||
-          compiler.tex.get('latexmk')
+          compiler.tex.get('latexmk') ||
+          hasDviChain()
         );
       }
       if (typeof compiler.tex.info === 'function') {
@@ -1154,11 +1172,14 @@ class OverleafLiveManager {
     this._mirrorProject.rootFile = mirrorRootFile;
 
     const olCompiler = this.project?.compiler || 'pdflatex';
-    let engine = olCompiler === 'latex' ? 'pdflatex' : olCompiler;
+    let engine = olCompiler === 'latex'
+      ? (hasDviChain() ? 'latex' : 'pdflatex')
+      : olCompiler;
     if (compiler.tex && typeof compiler.tex.get === 'function' && !compiler.tex.get(engine)) {
       engine = compiler.tex.get('xelatex') ? 'xelatex'
         : compiler.tex.get('pdflatex') ? 'pdflatex'
         : compiler.tex.get('lualatex') ? 'lualatex'
+        : hasDviChain() ? 'latex'
         : engine;
     }
 
@@ -1182,13 +1203,16 @@ class OverleafLiveManager {
       : [];
 
     const ok = Boolean(res?.ok && res?.pdf);
-    if (ok) this.lastCompileSource = 'local';
+    const partialOk = Boolean(!ok && res?.partialOk && res?.pdf);
+    if (ok || partialOk) this.lastCompileSource = 'local';
 
     return {
       ...res,
       ok,
+      partialOk,
       source: 'local',
       engine,
+      effectiveEngine: res?.effectiveEngine || engine,
       rootFile: this.rootFile,
       projectRoot: undefined,
       revision: undefined,

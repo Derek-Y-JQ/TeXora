@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
 const { IGNORED_DIRS, isTextFile } = require('./fsops');
+const { isBinaryBuffer, detectAndDecode, encodeText } = require('./encoding');
 
 const MAX_MATCHES = 800;
 const MAX_FILE_SIZE = 2 * 1024 * 1024;
@@ -65,7 +66,9 @@ async function searchProject(root, options) {
       try {
         const stat = await fsp.stat(full);
         if (stat.size > MAX_FILE_SIZE) continue;
-        text = await fsp.readFile(full, 'utf8');
+        const buf = await fsp.readFile(full);
+        if (isBinaryBuffer(buf, full)) continue;
+        text = detectAndDecode(buf, { defaultLocale: options.defaultLocale }).text;
       } catch {
         continue;
       }
@@ -127,9 +130,6 @@ function globToRegex(glob) {
   return parts.length ? `(${parts.join('|')})$` : '(?!)';
 }
 
-module.exports = { searchProject };
-
-
 async function replaceProject(root, options) {
   const matcher = makeMatcher(options);
   if (!matcher) return { ok: true, files: 0, replacements: 0 };
@@ -156,12 +156,15 @@ async function replaceProject(root, options) {
       const rel = path.relative(root, full).split(path.sep).join('/');
       if (includeRe && !includeRe.test(rel)) continue;
       if (excludeRe && excludeRe.test(rel)) continue;
-      let text = '';
+      let decoded = null;
       try {
         const stat = await fsp.stat(full);
         if (stat.size > MAX_FILE_SIZE) continue;
-        text = await fsp.readFile(full, 'utf8');
+        const buf = await fsp.readFile(full);
+        if (isBinaryBuffer(buf, full)) continue;
+        decoded = detectAndDecode(buf, { defaultLocale: options.defaultLocale });
       } catch { continue; }
+      const text = decoded.text;
       matcher.lastIndex = 0;
       let count = 0;
       if (useRegex) {
@@ -169,14 +172,26 @@ async function replaceProject(root, options) {
         count = (text.match(re) || []).length;
         if (count) {
           const next = text.replace(re, replacement);
-          if (next !== text) { await fsp.writeFile(full, next, 'utf8'); files++; replacements += count; touched.push(rel); }
+          if (next !== text) {
+            const { buffer } = encodeText(next, decoded.encoding, { bom: decoded.bom });
+            await fsp.writeFile(full, buffer);
+            files++;
+            replacements += count;
+            touched.push(rel);
+          }
         }
       } else {
         const re = new RegExp(matcher.source, matcher.flags);
         count = (text.match(re) || []).length;
         if (count) {
           const next = text.replace(re, () => replacement);
-          if (next !== text) { await fsp.writeFile(full, next, 'utf8'); files++; replacements += count; touched.push(rel); }
+          if (next !== text) {
+            const { buffer } = encodeText(next, decoded.encoding, { bom: decoded.bom });
+            await fsp.writeFile(full, buffer);
+            files++;
+            replacements += count;
+            touched.push(rel);
+          }
         }
       }
     }

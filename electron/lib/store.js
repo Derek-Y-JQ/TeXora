@@ -79,8 +79,13 @@ const DEFAULT_SETTINGS = {
   build: {
     engine: 'xelatex',
     autoEngine: true,
-    bibliography: 'biber',
+    bibliography: 'auto',
     recipe: 'auto',
+    shellEscape: 'ask',
+    shellEscapeProjects: {},
+    outputMode: 'auto',
+    compileTarget: 'auto',
+    miktexAutoInstall: 'always',
     livePreview: true,
     liveDelay: 900,
     buildOnSave: true,
@@ -91,7 +96,7 @@ const DEFAULT_SETTINGS = {
     cleanOnExit: false,
     pdfInRoot: true,
     extraArgs: '',
-    maxRuns: 3,
+    maxRuns: 5,
     timeout: 180,
     autoInstallMissing: 'ask',
     mirror: 'https://mirrors.tuna.tsinghua.edu.cn/CTAN/',
@@ -102,6 +107,10 @@ const DEFAULT_SETTINGS = {
   tex: {
     distro: 'auto',
     binPath: '',
+    texinputs: '',
+    bibinputs: '',
+    bstinputs: '',
+    extraPath: '',
     fontMode: 'ctex',
     fonts: process.platform === 'darwin' ? { latin: 'Times', cjk: 'Songti SC', mono: 'Menlo', sans: 'PingFang SC' } : { latin: 'Times New Roman', cjk: 'Microsoft YaHei', mono: 'Consolas', sans: 'Microsoft YaHei' }
   },
@@ -145,6 +154,9 @@ const DEFAULT_SETTINGS = {
     showPreview: true,
     showSidebar: true,
     problemsOpen: false
+  },
+  project: {
+    rootFiles: {}
   }
 };
 
@@ -213,6 +225,13 @@ class Store extends EventEmitter {
     if (!this.data.migrations?.welcomeOnLaunch202) {
       if (this.data.general) this.data.general.reopenLastProject = false;
       this.data.migrations = { ...this.data.migrations, welcomeOnLaunch202: true };
+      migrated = true;
+    }
+    // 2.3.5: auto-detect bibliography tool (Biber vs BibTeX) by default;
+    // migrate the legacy default ('biber') once while preserving explicit user choices.
+    if (!this.data.migrations?.bibAuto235) {
+      if (this.data.build?.bibliography === 'biber') this.data.build.bibliography = 'auto';
+      this.data.migrations = { ...this.data.migrations, bibAuto235: true };
       migrated = true;
     }
     // 2.0.2: the Endfield accents are yellow / lime / ice / amber; the earlier cyan maps to ice.
@@ -298,9 +317,11 @@ class Store extends EventEmitter {
   reset(section) {
     // Credentials and skill bindings are user assets: never drop them on reset.
     const keepAi = this.data.ai ? { apiKey: this.data.ai.apiKey, baseUrl: this.data.ai.baseUrl, provider: this.data.ai.provider, model: this.data.ai.model, skills: this.data.ai.skills } : null;
+    const keepMigrations = this.data.migrations ? structuredClone(this.data.migrations) : null;
     if (!section) this.data = structuredClone(DEFAULT_SETTINGS);
     else this.data[section] = structuredClone(DEFAULT_SETTINGS[section]);
     if (keepAi && this.data.ai) Object.assign(this.data.ai, keepAi);
+    if (keepMigrations) this.data.migrations = keepMigrations;
     this._save();
     this.emit('change', this.data, section || null);
     return this.data;

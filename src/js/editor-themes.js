@@ -1,4 +1,4 @@
-import * as monaco from 'monaco-editor/esm/vs/editor/editor.main';
+import * as monaco from './monaco.js';
 import { endfieldEditorChrome } from './endfield-editor.js';
 import { CODE_THEME_SPECS, buildMonacoTheme } from './editor-theme-data.js';
 

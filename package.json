@@ -1,6 +1,6 @@
 {
   "name": "texora",
-  "version": "2.3.4",
+  "version": "2.3.5",
   "description": "TeXora — a modern local-first LaTeX editor for Windows and macOS with block editing, SyncTeX, local history and controlled AI assistance",
   "main": "electron/main.js",
   "author": "TeXora Studio",
@@ -46,18 +46,19 @@
       "README.md",
       "LICENSE",
       "THIRD_PARTY_NOTICES.md",
-      "docs/**/*",
-      "samples/**/*",
+      "docs/licenses/**/*",
       "skills/**/*",
       "build/icon.ico",
-      "build/icon.png",
-      "!samples/**/.latex_cache/**",
-      "!samples/**/*.pdf",
-      "!samples/**/*.aux",
-      "!samples/**/*.log",
-      "!samples/**/*.synctex.gz"
+      "build/icon.png"
     ],
     "asar": true,
+    "compression": "maximum",
+    "electronLanguages": [
+      "en-US",
+      "zh-CN",
+      "zh-TW",
+      "ja"
+    ],
     "npmRebuild": false,
     "buildDependenciesFromSource": false,
     "win": {
@@ -80,6 +81,7 @@
       "createStartMenuShortcut": true,
       "shortcutName": "TeXora",
       "deleteAppDataOnUninstall": false,
+      "differentialPackage": false,
       "include": "build/installer.nsh"
     },
     "fileAssociations": [
@@ -134,6 +136,9 @@
         }
       ],
       "artifactName": "TeXora-${version}-mac-${arch}.${ext}"
+    },
+    "dmg": {
+      "format": "ULFO"
     }
   },
   "repository": {

@@ -100,6 +100,8 @@ export function createRibbon() {
         ['xelatex', 'XeLaTeX', '原生中文支持，推荐'],
         ['pdflatex', 'pdfLaTeX', '经典引擎，速度较快'],
         ['lualatex', 'LuaLaTeX', '支持 Lua 脚本与 OpenType'],
+        ['latex-dvipdfmx', 'LaTeX + dvipdfmx', 'DVI 转 PDF（中文/日文兼容）'],
+        ['latex-dvips', 'LaTeX + dvips + ps2pdf', '传统 PSTricks / EPS 链路'],
         ['latexmk', 'latexmk', '自动处理多遍编译与文献']
       ];
       return [
@@ -111,13 +113,12 @@ export function createRibbon() {
           onClick: () => ctx.cmd('build.engine', id)
         })),
         { separator: true },
-        {
-          label: '文献引擎',
-          icon: 'book',
-          onClick: () => {}
-        },
+        { group: '文献引擎' },
+        { label: `自动识别（推荐）`, checked: (s.build.bibliography || 'auto') === 'auto', onClick: () => ctx.api.settings.set('build.bibliography', 'auto') },
         { label: `Biber（biblatex）`, checked: s.build.bibliography === 'biber', onClick: () => ctx.api.settings.set('build.bibliography', 'biber') },
         { label: `BibTeX（传统）`, checked: s.build.bibliography === 'bibtex', onClick: () => ctx.api.settings.set('build.bibliography', 'bibtex') },
+        { label: `BibTeX8`, checked: s.build.bibliography === 'bibtex8', onClick: () => ctx.api.settings.set('build.bibliography', 'bibtex8') },
+        { label: `禁用文献处理`, checked: s.build.bibliography === 'none', onClick: () => ctx.api.settings.set('build.bibliography', 'none') },
         { separator: true },
         { label: '自动编译', icon: 'eye', checked: s.build.livePreview, key: '自动', onClick: () => ctx.cmd('view.livePreview') },
         { label: '保存时自动编译', icon: 'download', checked: s.build.buildOnSave, onClick: () => ctx.api.settings.set('build.buildOnSave', !s.build.buildOnSave) },
@@ -129,7 +130,12 @@ export function createRibbon() {
         { label: '编译设置…', icon: 'sliders', onClick: () => ctx.cmd('settings.open', 'build') }
       ];
     },
-    engine: () => (ctx.state.overleafLive?.active ? MENUS.build().slice(0, 9) : MENUS.build().slice(0, 5)),
+    engine: () => {
+      if (ctx.state.overleafLive?.active) return MENUS.build().slice(0, 9);
+      const items = MENUS.build();
+      const sepIdx = items.findIndex((item) => item.separator);
+      return sepIdx > 0 ? items.slice(0, sepIdx) : items;
+    },
     codeTheme: () => {
       const current = ctx.state.settings.appearance.codeTheme || 'auto';
       const toItem = ([id, label, swatch]) => ({
@@ -273,7 +279,17 @@ export function createRibbon() {
     if (themeLabel) themeLabel.textContent = theme?.[1] || '代码主题';
     const themeBtn = $('#codeThemeBtn');
     if (themeBtn) themeBtn.title = '更换代码高亮主题 · ' + (theme?.[1] || '跟随日夜');
-    const engNames = { xelatex: 'XeLaTeX', pdflatex: 'pdfLaTeX', lualatex: 'LuaLaTeX', latexmk: 'latexmk', latex: 'LaTeX' };
+    const engNames = {
+      xelatex: 'XeLaTeX',
+      pdflatex: 'pdfLaTeX',
+      lualatex: 'LuaLaTeX',
+      'latex-dvipdfmx': 'LaTeX + dvipdfmx',
+      'latex-dvips': 'LaTeX + dvips',
+      platex: 'pLaTeX',
+      uplatex: 'upLaTeX',
+      latexmk: 'latexmk',
+      latex: 'LaTeX'
+    };
     const olEng = engNames[ctx.state.overleafLive?.compiler || 'pdflatex'] || 'pdfLaTeX';
     const engineLabel = isLocalMirror
       ? `本地 · ${olEng}`

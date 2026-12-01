@@ -12,7 +12,8 @@ import { packageInsertion } from './js/code-blocks.js';
 import { projectOutline } from './js/project-outline.js';
 import { EditorController, monaco, clearMathPreviewCache } from './js/editor.js';
 import { PreviewController } from './js/preview.js';
-import {texHealth} from './js/tex-health.js';
+import { texHealth } from './js/tex-health.js';
+import { detectProjectEngine } from './js/engine-detect.js';
 import { Sidebar } from './js/sidebar.js';
 import { createCommands } from './js/commands.js';
 import { createRibbon } from './js/ribbon.js';
@@ -30,6 +31,20 @@ import {
 
 const api = window.texora;
 ctx.api = api;
+
+const INSTALLABLE_TEX_FILE_RE = /\.(?:sty|cls|def|cfg|fd|bbx|cbx|lbx|dbx|bst|clo|lco|dfu|enc|map|tfm|vf|pfb|pfa|mf|ist|lua)$/i;
+const ENCODING_CHOICES = [
+  ['utf-8', 'UTF-8'],
+  ['gb18030', 'GB18030 / GBK'],
+  ['big5', 'Big5'],
+  ['shift_jis', 'Shift-JIS'],
+  ['euc-jp', 'EUC-JP'],
+  ['euc-kr', 'EUC-KR'],
+  ['windows-1252', 'Windows-1252 / Latin-1'],
+  ['utf-16le', 'UTF-16 LE'],
+  ['utf-16be', 'UTF-16 BE']
+];
+let promptedShellEscapeProjects = new Set();
 
 let info = null;
 let mdMode = false;
@@ -290,12 +305,82 @@ function wireTitlebar() {
   $('#sbRootFile').addEventListener('click', () => chooseRootFile());
 }
 
+function updateDocumentMetaStatus(doc) {
+  const encEl = $('.sb-encoding');
+  const eolEl = $('.sb-eol');
+  if (encEl) {
+    const enc = (doc?.encoding || 'utf-8').toUpperCase() + (doc?.bom ? ' (BOM)' : '');
+    encEl.textContent = enc;
+    encEl.title = '当前文件编码 · 点击切换重新读取或转换保存';
+    encEl.style.cursor = doc && !doc.isOverleafLive ? 'pointer' : '';
+  }
+  if (eolEl) {
+    eolEl.textContent = doc?.eol || 'LF';
+  }
+}
+
+function chooseDocumentEncoding(anchor) {
+  const doc = ctx.state.docs.get(ctx.state.activePath);
+  if (!doc || doc.isOverleafLive) return;
+  const current = (doc.encoding || 'utf-8').toLowerCase();
+  const items = [
+    { group: '使用指定编码重新读取' },
+    ...ENCODING_CHOICES.map(([enc, label]) => ({
+      label,
+      checked: current === enc,
+      onClick: async () => {
+        if (doc.dirty) {
+          const ok = await ctx.dialogs.confirm({
+            title: '重新读取文件',
+            message: '当前文件有未保存的修改，按新编码重新读取将丢失未保存改动，确定继续吗？',
+            confirmText: '重新读取',
+            danger: true
+          });
+          if (!ok) return;
+        }
+        const res = await api.fs.read(doc.path, { encoding: enc });
+        if (!res?.ok) return toast({ type: 'error', title: '重新读取失败', body: res?.error || '' });
+        doc.encoding = res.encoding || enc;
+        doc.bom = Boolean(res.bom);
+        doc.eol = res.eol || doc.eol || 'LF';
+        doc.savedText = res.text;
+        doc.dirty = false;
+        doc.model.setValue(res.text);
+        updateDocumentMetaStatus(doc);
+        renderTabs();
+        toast({ type: 'info', title: '已切换编码读取', body: label });
+      }
+    })),
+    { separator: true },
+    { group: '转换为指定编码并保存' },
+    ...ENCODING_CHOICES.map(([enc, label]) => ({
+      label: `转为 ${label} 保存`,
+      onClick: async () => {
+        const text = doc.model.getValue();
+        const res = await api.fs.write(doc.path, text, { encoding: enc });
+        if (!res?.ok) return toast({ type: 'error', title: '编码转换保存失败', body: res?.error || '' });
+        doc.encoding = res.encoding || enc;
+        doc.bom = enc === 'utf-16le' || enc === 'utf-16be';
+        doc.savedText = text;
+        doc.dirty = false;
+        doc.mtime = res.mtime;
+        updateDocumentMetaStatus(doc);
+        renderTabs();
+        toast({ type: 'success', title: '已转换编码保存', body: label });
+      }
+    }))
+  ];
+  openMenu(anchor, items, { align: 'right', minWidth: 230 });
+}
+
 function wireStatusbar() {
   const sb = $('#sbBuild');
   sb.addEventListener('click', () => (ctx.state.build.running ? ctx.cmd('build.stop') : ctx.cmd('build.run')));
   $('#sbProblems').addEventListener('click', () => ctx.cmd('build.toggleProblems'));
   $('#sbLive').addEventListener('click', () => ctx.cmd('view.livePreview'));
   $('#sbWrap').addEventListener('click', () => ctx.cmd('view.toggleWordWrap'));
+  const encEl = $('.sb-encoding');
+  if (encEl) encEl.addEventListener('click', () => chooseDocumentEncoding(encEl));
 }
 
 /* -------------------------------------------------------------- find bar */
@@ -687,29 +772,30 @@ async function autoSelectEngine(silent = false) {
   const root = ctx.state.project.root;
   const rootFile = ctx.state.project.rootFile;
   if (!root || !rootFile) return;
-  const files = [rootFile];
-  for (const rel of (ctx.state.assets?.tex || []).slice(0, 40)) {
-    const full = joinPath(root, rel);
-    if (full !== rootFile) files.push(full);
-  }
-  let text = '';
-  for (const file of files) {
-    const res = await api.fs.read(file).catch(() => null);
-    if (res?.ok && res.text) {
-      text += '\n' + res.text;
-      if (/[\u3400-\u9fff]/.test(text) && /ctex|xeCJK|fontspec/.test(text)) break;
-    }
-  }
-  let engine = 'pdflatex';
-  if (/luatexja|luacode|luatexbase/.test(text)) engine = 'lualatex';
-  else if (/[\u3400-\u9fff]/.test(text) || /ctex|xeCJK|fontspec/.test(text)) engine = 'xelatex';
+  const detected = await detectProjectEngine({
+    rootFile,
+    root,
+    readFile: async (file) => api.fs.read(file).catch(() => null)
+  });
+  const engine = detected?.engine || 'pdflatex';
   if (engine === ctx.state.settings.build.engine) return;
   ctx.state.settings.build.engine = engine;
   await api.settings.set('build.engine', engine);
   ctx.ribbon.refresh();
   if (!silent) {
-    const label = engine === 'xelatex' ? 'XeLaTeX（中文项目）' : engine === 'lualatex' ? 'LuaLaTeX（Lua 项目）' : 'pdfLaTeX（英文项目）';
-    toast({ type: 'info', title: '已自动切换编译引擎', body: label, timeout: 2200 });
+    const labels = {
+      xelatex: 'XeLaTeX（中文项目）',
+      lualatex: 'LuaLaTeX（Lua 项目）',
+      pdflatex: 'pdfLaTeX（英文项目）',
+      'latex-dvipdfmx': 'LaTeX + dvipdfmx',
+      'latex-dvips': 'LaTeX + dvips + ps2pdf',
+      latexmk: 'latexmk',
+      platex: 'pLaTeX',
+      uplatex: 'upLaTeX',
+      latex: 'LaTeX'
+    };
+    const suffix = detected?.source === 'magic' ? '（% !TeX program）' : '';
+    toast({ type: 'info', title: '已自动切换编译引擎', body: (labels[engine] || engine) + suffix, timeout: 2200 });
   }
 }
 
@@ -721,6 +807,9 @@ async function refreshEnvDefs() {
   try {
     const files = [];
     for (const rel of (ctx.state.assets?.tex || []).slice(0, 60)) {
+      files.push(rel);
+    }
+    for (const rel of (ctx.state.assets?.styles || []).slice(0, 30)) {
       files.push(rel);
     }
     const texts = [];
@@ -1449,7 +1538,18 @@ async function openDocument(path, opts = {}) {
       if (!res.ok) return toast({ type: 'error', title: '读取失败', body: res.error || '' });
       if (res.binary) return toast({ type: 'info', title: '暂不支持预览此类型', body: baseName(path) });
       const model = ctx.editor.createModel(path, res.text);
-      doc = { path, name: baseName(path), model, dirty: false, mtime: res.mtime, viewState: null, savedText: res.text };
+      doc = {
+        path,
+        name: baseName(path),
+        model,
+        dirty: false,
+        mtime: res.mtime,
+        viewState: null,
+        savedText: res.text,
+        encoding: res.encoding || 'utf-8',
+        bom: Boolean(res.bom),
+        eol: res.eol || 'LF'
+      };
       ctx.state.docs.set(path, doc);
       model.onDidChangeContent(() => {
         doc.dirty = doc.model.getValue() !== doc.savedText;
@@ -1469,6 +1569,7 @@ async function openDocument(path, opts = {}) {
   setEmptyState(false);
   renderTabs();
   renderBreadcrumbs();
+  updateDocumentMetaStatus(doc);
   updateStats();
   ctx.editor.doParse();
   ctx.state.previewMode = extOf(path) === 'md' ? 'markdown' : 'pdf';
@@ -1921,14 +2022,19 @@ async function runBuild(opts = {}) {
     buildStartedAt = Date.now();
     setBuildStatus('building', '编译中…');
     ctx.preview.setBusy(true);
-    const res = await api.build.run({ file: ctx.state.activePath, live: !!opts.live, background: !!opts.background });
+    const res = await api.build.run({
+      file: opts.file || ctx.state.activePath,
+      forceFile: Boolean(opts.forceFile),
+      live: !!opts.live,
+      background: !!opts.background
+    });
     if (generation !== previewGeneration) return;
     if (res?.needsProjectBuild) {
       ctx.preview.setBusy(false);
       setBuildStatus('idle', '点击编译以加载项目配置');
     }
     if (res && res.error) {
-      if(ctx.state.build.state!=='error')handleBuildDone({...res,ok:false,rootFile:ctx.state.project.rootFile});
+      if(ctx.state.build.state!=='error')handleBuildDone({...res,ok:false,rootFile:res.rootFile||ctx.state.project.rootFile});
     }
   } catch (err) {
     handleBuildDone({ok:false,error:err.message,rootFile:ctx.state.project.rootFile});
@@ -2013,25 +2119,36 @@ function handleBuildDone(result) {
   if (previewSuspended) return;
   if(result.cached&&ctx.state.externalPdf)return;
   if (result.projectRoot && (result.projectRoot !== ctx.state.project.root || result.revision !== ctx.state.project.revision)) return;
-  if (result.rootFile && result.rootFile !== ctx.state.project.rootFile) return;
+  const isStandaloneTarget = Boolean(result.rootFile && result.rootFile !== ctx.state.project.rootFile && !result.cached);
+  if (result.cached && result.rootFile && result.rootFile !== ctx.state.project.rootFile) return;
+  const hasUsablePdf = Boolean((result.ok || result.partialOk) && (result.previewPdf || result.pdf));
   ctx.state.build.running = false;
   ctx.state.build.result = result;
   ctx.state.build.state = result.ok ? 'ok' : 'error';
   ctx.state.problems = [...(result.problems || [])];
-  if(!result.ok&&!ctx.state.problems.some(p=>p.severity==='error'))ctx.state.problems.push({severity:'error',file:result.rootFile||ctx.state.project.rootFile,line:0,message:result.error||'编译未成功，请查看原始日志末尾',source:'texora'});
+  if(!result.ok&&!result.partialOk&&!ctx.state.problems.some(p=>p.severity==='error'))ctx.state.problems.push({severity:'error',file:result.rootFile||ctx.state.project.rootFile,line:0,message:result.error||'编译未成功，请查看原始日志末尾',source:'texora'});
   const errorCount=ctx.state.problems.filter(p=>p.severity==='error').length;
   if(!result.ok)ctx.state.log+='\n— 本次失败的日志末尾 —\n'+(result.transcriptTail||result.error||'未收到排版日志，请检查引擎与文件写入权限。')+'\n';
   ctx.preview.setBusy(false);
-  setBuildStatus(result.ok ? 'ok' : 'error', result.cached ? '已加载 PDF' : result.ok ? `编译成功 · ${(result.duration / 1000).toFixed(1)}s` : `编译失败 · ${errorCount} 个错误`);
+  const statusText = result.cached
+    ? '已加载 PDF'
+    : result.ok
+      ? `编译成功 · ${(result.duration / 1000).toFixed(1)}s`
+      : result.partialOk
+        ? `已生成 PDF（含 ${errorCount} 个错误）`
+        : `编译失败 · ${errorCount} 个错误`;
+  setBuildStatus(result.ok ? 'ok' : 'error', statusText);
   lastPages = result.pages || [];
+  const pdfIdentity = result.rootFile || ctx.state.project.rootFile;
   if (ctx.state.previewMode !== 'markdown') {
-    if(result.ok&&result.pdf){
-      ctx.state.externalPdf='';
-      void ctx.preview.openPdf(result.previewPdf||result.pdf,{identity:ctx.state.project.rootFile,at:result.at||Date.now()});
-    }
-    else if (result.ok&&result.pages?.length) ctx.preview.render(result.pages, { keepZoom: true });
-    else if(!result.ok&&ctx.preview.currentPdf())ctx.preview.hidePlaceholder();
-    else {
+    if (hasUsablePdf) {
+      ctx.state.externalPdf = '';
+      void ctx.preview.openPdf(result.previewPdf || result.pdf, { identity: pdfIdentity, at: result.at || Date.now() });
+    } else if (result.ok && result.pages?.length) {
+      ctx.preview.render(result.pages, { keepZoom: true });
+    } else if (!result.ok && ctx.preview.currentPdf()) {
+      ctx.preview.hidePlaceholder();
+    } else {
       ctx.preview.showPlaceholder(result.ok ? 'PDF 已生成，但预览渲染失败；请查看编译日志或用外部阅读器打开' : '编译失败，请查看问题面板');
     }
   }
@@ -2041,16 +2158,31 @@ function handleBuildDone(result) {
   setTimeout(() => ctx.editor.refreshMathZones(), 1200);
   ctx.sidebar.refreshLive();
   ctx.ribbon.refresh();
+  if (result.effectiveEngine && !ctx.state.overleafLive?.active) {
+    const sbEngine = $('#sbEngine');
+    if (sbEngine) {
+      sbEngine.textContent = result.effectiveEngine;
+      sbEngine.title = result.magicSource
+        ? `由魔法注释指定（${baseName(result.magicSource)}）`
+        : isStandaloneTarget
+          ? `编译目标：${baseName(result.rootFile)}`
+          : '当前本地编译引擎';
+    }
+  }
   const firstErr = ctx.state.problems.find((p) => p.severity === 'error');
   if (!result.ok) {
-    if(ctx.preview.currentPdf())ctx.preview.updateDocumentStatus('编译失败 · 当前显示上次成功的 PDF');
-    problemsTab='log';
+    if (result.partialOk) {
+      ctx.preview.updateDocumentStatus(`已更新 PDF · 含 ${errorCount} 个非致命错误`);
+    } else if (ctx.preview.currentPdf()) {
+      ctx.preview.updateDocumentStatus('编译失败 · 当前显示上次成功的 PDF');
+    }
+    problemsTab = 'log';
     openProblems(true);
-    if (!ctx.state.build.lastToast || Date.now() - ctx.state.build.lastToast > 4000) {
+    if (!result.live && (!ctx.state.build.lastToast || Date.now() - ctx.state.build.lastToast > 4000)) {
       ctx.state.build.lastToast = Date.now();
       toast({
-        type: 'error',
-        title: '编译失败',
+        type: result.partialOk ? 'warn' : 'error',
+        title: result.partialOk ? '已生成 PDF（存在非致命错误）' : '编译失败',
         body: firstErr ? `${baseName(firstErr.file || '')}${firstErr.line ? ':' + firstErr.line : ''} ${firstErr.message}`.slice(0, 140) : '请查看问题面板',
         timeout: 6000
       });
@@ -2058,25 +2190,49 @@ function handleBuildDone(result) {
   } else if (!result.live && !result.cached) {
     toast({ type: 'success', title: '编译成功', body: `${((result.duration || 0) / 1000).toFixed(1)}s`, timeout: 2600 });
   }
-  // missing package prompt
-  const missing = (result.problems || []).find((p) => p.missingFile && /\.sty$/.test(p.missingFile));
+  // Shell-escape per-project trust prompt
+  if (result.needsShellEscape && !result.live && ctx.state.settings.build.shellEscape === 'ask' && ctx.state.project.root) {
+    const projKey = ctx.state.project.root.toLowerCase();
+    if (!promptedShellEscapeProjects.has(projKey)) {
+      promptedShellEscapeProjects.add(projKey);
+      void promptTrustShellEscape(ctx.state.project.root, result.shellEscapePackages || []);
+    }
+  }
+  // Missing package / TeX file prompt (broad allowlist: .sty/.cls/.def/.fd/.bst/.tfm/...)
+  const missing = (result.problems || []).find((p) => p.missingFile && !/[\\/]/.test(p.missingFile) && INSTALLABLE_TEX_FILE_RE.test(p.missingFile));
   if (missing && ctx.state.settings.build.autoInstallMissing === 'ask') {
-    promptInstallPackage(missing.missingFile.replace(/\.sty$/, ''));
+    promptInstallPackage(missing.missingFile);
   }
   updateStats();
 }
 
-async function promptInstallPackage(pkg) {
+async function promptTrustShellEscape(projectRoot, pkgs = []) {
+  const pkgText = pkgs.length ? `（${pkgs.join(', ')}）` : '';
   const ok = await ctx.dialogs.confirm({
-    title: '缺少宏包',
-    message: `检测到缺失宏包 ${pkg}.sty，是否立即下载安装？`,
+    title: '启用 -shell-escape 外部命令权限',
+    message: `当前项目使用的宏包${pkgText}需要启用 -shell-escape 才能完成编译，是否信任此项目并重新编译？`,
+    detail: `项目路径：${projectRoot}\n仅对该项目生效，可在「设置 → 编译与预览」中随时修改策略。`,
+    confirmText: '信任并重编'
+  });
+  if (!ok) return;
+  const res = await api.build.trustShellEscape(projectRoot);
+  if (!res?.ok) return toast({ type: 'error', title: '设置失败', body: res?.error || '' });
+  toast({ type: 'success', title: '已信任此项目的 -shell-escape', body: '正在重新编译…' });
+  ctx.cmd('build.run');
+}
+
+async function promptInstallPackage(missingFile) {
+  const display = String(missingFile || '').trim();
+  const ok = await ctx.dialogs.confirm({
+    title: '缺少宏包或 TeX 文件',
+    message: `检测到缺失文件 ${display}，是否立即查找并下载安装所属宏包？`,
     detail: `使用镜像：${ctx.state.settings.build.mirror || '默认 CTAN'} · 安装完成后将自动重新编译`,
     confirmText: '安装并重编'
   });
   if (!ok) return;
-  const res = await api.tex.installPackage(pkg);
+  const res = await api.tex.installPackage(display);
   if (!res.ok) return toast({ type: 'error', title: '安装失败', body: res.error, timeout: 7000 });
-  toast({ type: 'success', title: `${pkg} 已安装`, body: '正在重新编译…' });
+  toast({ type: 'success', title: `${display} 已安装`, body: '正在重新编译…' });
   ctx.cmd('build.run');
 }
 

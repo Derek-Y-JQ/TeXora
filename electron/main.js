@@ -12,9 +12,10 @@ const path = require('node:path');
 const os = require('node:os');
 
 const { Store } = require('./lib/store');
-const { ProjectService } = require('./lib/fsops');
-const { TexEnv } = require('./lib/texenv');
-const { CodeTools } = require('./lib/code-tools');
+const { ProjectService, projectRootKey } = require('./lib/fsops');
+const { TexEnv, captureLoginShellEnv } = require('./lib/texenv');
+const { CodeTools, trustShellEscape } = require('./lib/code-tools');
+const { readTextFile } = require('./lib/encoding');
 const { Compiler } = require('./lib/compiler');
 const { History } = require('./lib/history');
 const { AiService } = require('./lib/ai');
@@ -35,10 +36,24 @@ const dialog = i18n.wrapDialog(electronDialog);
 const DIST = path.join(__dirname, '..', 'dist');
 app.setName('TeXora');
 const isMac = process.platform === 'darwin';
+if (process.platform !== 'win32') {
+  try {
+    const shellEnv = captureLoginShellEnv();
+    for (const [key, val] of Object.entries(shellEnv || {})) {
+      if (!val) continue;
+      if (key === 'PATH') {
+        const merged = [...(process.env.PATH || '').split(path.delimiter), ...val.split(path.delimiter)].filter(Boolean);
+        process.env.PATH = [...new Set(merged)].join(path.delimiter);
+      } else if (!process.env[key]) {
+        process.env[key] = val;
+      }
+    }
+  } catch {}
+}
 if (isMac) {
   const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   dirs.push('/Library/TeX/texbin', path.join(os.homedir(), 'Library/TinyTeX/bin/universal-darwin'),
-    '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin');
+    '/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin', '/usr/bin', '/bin');
   process.env.PATH = [...new Set(dirs)].join(path.delimiter);
 }
 // Packaged builds keep the stable %APPDATA%\\TeXora store (settings survive updates).
@@ -653,12 +668,29 @@ handle('settings:get', async () => store.all());
 handle('settings:set', async (patchOrKey, value) => {
   store.set(patchOrKey, value);
   broadcastSettings();
-  if (patchOrKey === 'tex.binPath' || patchOrKey === 'build.engine') tex.detect();
+  const touchesKey = (prefix) => {
+    if (typeof patchOrKey === 'string') return patchOrKey === prefix || patchOrKey.startsWith(prefix + '.');
+    if (patchOrKey && typeof patchOrKey === 'object') {
+      const [head, tail] = prefix.split('.');
+      if (tail) return Boolean(patchOrKey[head] && Object.prototype.hasOwnProperty.call(patchOrKey[head], tail));
+      return Object.prototype.hasOwnProperty.call(patchOrKey, head);
+    }
+    return false;
+  };
+  if (touchesKey('tex.binPath') || touchesKey('tex.extraPath') || touchesKey('build.engine')) {
+    tex.detect();
+  } else if (
+    touchesKey('tex.texinputs') || touchesKey('tex.bibinputs') || touchesKey('tex.bstinputs') ||
+    touchesKey('build.autoInstallMissing') || touchesKey('build.miktexAutoInstall')
+  ) {
+    tex.refreshEnv();
+  }
   return store.all();
 });
 handle('settings:reset', async (section) => {
   store.reset(section);
   broadcastSettings();
+  if (!section || section === 'tex' || section === 'build') tex.detect();
   return store.all();
 });
 handle('settings:defaults', async () => require('./lib/store').DEFAULT_SETTINGS);
@@ -738,7 +770,9 @@ handle('project:assets', async () => ({ ok: true, ...(await project.assets()) })
 handle('project:setRootFile', async (file) => {
   compiler.stop();compiler.lastResult=null;
   project.rootFile = file;
-  store.set('project.rootFile.' + Buffer.from(project.root).toString('hex').slice(0, 12), file);
+  if (project.root) {
+    store.set('project.rootFiles.' + projectRootKey(project.root), file);
+  }
   return { ok: true, rootFile: file };
 });
 handle('project:refreshRoot', async () => {
@@ -747,25 +781,25 @@ handle('project:refreshRoot', async () => {
 });
 
 // ------------------------------------------------------------------- file ops
-handle('fs:read', async (file) => {
+handle('fs:read', async (file, opts) => {
   if (typeof file === 'string' && file.startsWith('overleaf://')) {
     return await overleafLive.readDocText(file);
   }
-  return { ok: true, ...(await project.read(file)) };
+  return { ok: true, ...(await project.read(file, opts)) };
 });
 handle('pdf:open',async file=>{
   if(!/\.pdf$/i.test(file))throw Error('请选择 PDF 文件');
   const stat=await fsp.stat(file);if(!stat.isFile())throw Error('PDF 文件不存在');
   let syncable=false;
   const last=compiler.lastResult,trace=last?.synctexPdf||last?.pdf;
-  if(last?.ok&&last.rootFile===project.rootFile&&trace&&(fs.existsSync(trace.replace(/\.pdf$/i,'.synctex.gz'))||fs.existsSync(trace.replace(/\.pdf$/i,'.synctex')))){
+  if((last?.ok||last?.partialOk)&&trace&&(fs.existsSync(trace.replace(/\.pdf$/i,'.synctex.gz'))||fs.existsSync(trace.replace(/\.pdf$/i,'.synctex')))){
     const hash=bytes=>require('node:crypto').createHash('sha256').update(bytes).digest('hex');
     try{syncable=hash(await fsp.readFile(file))===hash(await fsp.readFile(trace));}catch{}
   }
   return {ok:true,pdf:path.resolve(file),at:stat.mtimeMs,size:stat.size,syncable};
 });
-handle('fs:write', async (file, text) => {
-  const res = await project.write(file, text);
+handle('fs:write', async (file, text, opts) => {
+  const res = await project.write(file, text, opts);
   return { ok: true, ...res };
 });
 handle('fs:stat', async (file) => {
@@ -822,6 +856,12 @@ handle('build:cleanPlan',async all=>compiler.cleanPlan(!!all));
 handle('build:last', async () => compiler.lastResult || { ok: false });
 handle('build:existing', async () => compiler.loadExisting());
 handle('build:state', async () => ({ running: compiler.running }));
+handle('build:trustShellEscape', async (root) => {
+  const target = root || project.root;
+  if (!target) return { ok: false, error: '尚未打开项目' };
+  trustShellEscape(store, target);
+  return { ok: true, root: target };
+});
 
 // --------------------------------------------------------------------- TeX env
 handle('tex:info', async () => ({ ok: true, ...tex.info() }));
@@ -840,24 +880,35 @@ handle('tex:styFiles', async () => ({ ok: true, files: await tex.styFiles() }));
 
 handle('tex:envDefs', async (payload = {}) => {
   const exe = tex.get('kpsewhich');
-  if (!exe) return { ok: false, defs: {}, error: '未检测到 kpsewhich' };
   const { run } = require('./lib/run');
   const root = project.root || '';
-  const names = [payload.cls, ...(payload.packages || [])].filter(Boolean).map((s) => String(s).trim()).filter(Boolean).slice(0, 60);
+  const rootDir = project.rootFile ? path.dirname(project.rootFile) : root;
+  const targets = [];
+  if (payload.cls) {
+    const clsName = String(payload.cls).trim();
+    if (clsName) targets.push({ name: clsName, file: /\.(sty|cls)$/i.test(clsName) ? clsName : clsName + '.cls' });
+  }
+  for (const pkg of (payload.packages || [])) {
+    const pkgName = String(pkg || '').trim();
+    if (pkgName) targets.push({ name: pkgName, file: /\.(sty|cls)$/i.test(pkgName) ? pkgName : pkgName + '.sty' });
+  }
   const defs = {};
-  for (const name of names) {
-    const file = /.(sty|cls)$/i.test(name) ? name : name + '.sty';
+  for (const { name, file } of targets.slice(0, 60)) {
     let found = '';
-    const local = path.join(root, file);
-    if (root && fs.existsSync(local)) found = local;
-    if (!found) {
+    for (const dir of [rootDir, root]) {
+      if (!dir) continue;
+      const local = path.join(dir, file);
+      if (fs.existsSync(local)) { found = local; break; }
+    }
+    if (!found && exe) {
       try {
-        const res = await run(exe, [file], { cwd: root, env: tex.env, timeout: 15000 });
+        const res = await run(exe, [file], { cwd: rootDir || root || undefined, env: tex.env, timeout: 15000 });
         found = (res.output || '').split(/\r?\n/).map((s) => s.trim()).find((s) => /\.(sty|cls)$/i.test(s)) || '';
       } catch {}
     }
     if (!found) continue;
-    const content = await fsp.readFile(found, 'utf8').catch(() => '');
+    const decoded = await readTextFile(found).catch(() => null);
+    const content = decoded?.text || '';
     if (!content) continue;
     const label = name.replace(/\.(sty|cls)$/i, '');
     for (const m of content.matchAll(/\\(?:newenvironment|NewDocumentEnvironment|DeclareDocumentEnvironment|newtheorem)\*?\{([^}]+)\}/g)) {
@@ -865,6 +916,7 @@ handle('tex:envDefs', async (payload = {}) => {
       if (env && !defs[env]) defs[env] = label;
     }
   }
+  if (!exe && !Object.keys(defs).length) return { ok: false, defs: {}, error: '未检测到 kpsewhich' };
   return { ok: true, defs };
 });
 handle('tex:synctexForward', async (file, line, column) => compiler.synctexForward(file, line, column));

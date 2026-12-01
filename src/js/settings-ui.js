@@ -152,11 +152,13 @@ export function createSettingsUI() {
       <p class="settings-section-desc">编译引擎、文献工具链、自动编译、过程文件隔离与 SyncTeX 交互方式。</p>
       ${group('引擎与工具链')}
       <div class="setting-card">
-        ${switchRow('build.autoEngine', '根据项目自动选择引擎', '打开项目时识别中文/ctex/fontspec：中文项目用 XeLaTeX，纯英文项目用 pdfLaTeX')}
-        ${selectRow('build.engine', '默认编译引擎', '全局默认，可在工具栏临时切换', [['xelatex', 'XeLaTeX（推荐，中文友好）'], ['pdflatex', 'pdfLaTeX'], ['lualatex', 'LuaLaTeX'], ['latexmk', 'latexmk（自动多遍）']])}
-        ${selectRow('build.bibliography', '文献引擎', '', [['biber', 'Biber（biblatex）'], ['bibtex', 'BibTeX（传统）']])}
-        ${selectRow('build.recipe', '编译方式', '自动模式识别项目中的 latexmkrc。', [['auto', '自动（按引擎多遍编译）'], ['latexmk', 'latexmk 统一调度'], ['xelatex', '固定 XeLaTeX'], ['pdflatex', '固定 pdfLaTeX'], ['lualatex', '固定 LuaLaTeX']])}
-        ${inputRow('build.maxRuns', '最大编译遍数', '用于交叉引用稳定', { type: 'number', width: 100 })}
+        ${switchRow('build.autoEngine', '根据项目自动选择引擎', '打开项目时识别中文/ctex/fontspec：中文项目用 XeLaTeX，纯英文项目用 pdfLaTeX（尊重 % !TeX program）')}
+        ${selectRow('build.engine', '默认编译引擎', '全局默认，可在工具栏临时切换', [['xelatex', 'XeLaTeX（推荐，中文友好）'], ['pdflatex', 'pdfLaTeX'], ['lualatex', 'LuaLaTeX'], ['latex-dvipdfmx', 'LaTeX + dvipdfmx（DVI 转 PDF）'], ['latex-dvips', 'LaTeX + dvips + ps2pdf（PSTricks / EPS）'], ['latexmk', 'latexmk（自动多遍）']])}
+        ${selectRow('build.bibliography', '文献引擎', '自动模式根据 .bcf / .aux 及 % !BIB program 选择 Biber 或 BibTeX', [['auto', '自动识别（推荐）'], ['biber', 'Biber（biblatex）'], ['bibtex', 'BibTeX（传统）'], ['bibtex8', 'BibTeX8'], ['none', '禁用文献处理']])}
+        ${selectRow('build.recipe', '编译方式', '自动模式识别项目中的 latexmkrc 与魔法注释。', [['auto', '自动（按引擎多遍编译）'], ['latexmk', 'latexmk 统一调度'], ['xelatex', '固定 XeLaTeX'], ['pdflatex', '固定 pdfLaTeX'], ['lualatex', '固定 LuaLaTeX'], ['latex-dvipdfmx', '固定 LaTeX + dvipdfmx'], ['latex-dvips', '固定 LaTeX + dvips + ps2pdf']])}
+        ${selectRow('build.compileTarget', '编译目标文件', '项目存在多个独立 .tex 时决定编译哪一个', [['auto', '自动（当前文件独立可编译时编译当前，否则编主文档）'], ['root', '始终编译项目主文档'], ['active', '优先编译当前打开的文档']])}
+        ${selectRow('build.shellEscape', '外部命令权限（-shell-escape）', 'minted / svg / tikzexternalize / gnuplot 等宏包需要外部命令权限', [['ask', '首次检测到时询问并按项目信任（推荐）'], ['always', '始终启用 -shell-escape'], ['never', '始终禁用']])}
+        ${inputRow('build.maxRuns', '最大编译遍数', '用于交叉引用、目录、索引与术语表收敛（1–8）', { type: 'number', width: 100 })}
         ${inputRow('build.timeout', '单次编译超时（秒）', '', { type: 'number', width: 100 })}
         ${inputRow('build.extraArgs', '附加编译参数', '例如 -shell-escape，留空则不添加', { placeholder: '-shell-escape' })}
       </div>
@@ -170,7 +172,8 @@ export function createSettingsUI() {
       </div>
       ${group('过程文件与清理')}
       <div class="setting-card">
-        ${inputRow('build.cacheDir', '编译缓存目录', '支持项目内相对目录或独立绝对路径；输出目录兼容性错误会自动回退到英文缓存', { mono: true })}
+        ${selectRow('build.outputMode', '输出目录模式', '自动模式在检测到 minted / pythontex / svg 等特殊宏包时回退源文件同目录输出', [['auto', '自动（常规隔离缓存，特殊宏包回退同目录）'], ['cache', '始终使用隔离缓存目录'], ['inplace', '源文件同目录输出（兼容 TeXstudio）']])}
+        ${inputRow('build.cacheDir', '编译缓存目录', '支持项目内相对目录、独立绝对路径或 .（同目录）；输出目录兼容性错误会自动回退到英文缓存', { mono: true })}
         ${switchRow('build.pdfInRoot', '在项目根目录同步一份 PDF', '便于分享与外部打开')}
         ${switchRow('build.cleanOnExit', '退出时自动清理过程文件', '')}
         <div class="setting-row">
@@ -207,6 +210,10 @@ export function createSettingsUI() {
           </div>
         </div>
         ${inputRow('tex.binPath', 'TeX 可执行文件目录', '留空则自动在 PATH 与常见安装位置中探测', { mono: true, placeholder: document.documentElement.dataset.platform === 'darwin' ? '/Library/TeX/texbin' : 'C:\\...\\MiKTeX\\miktex\\bin\\x64', width: 360 })}
+        ${inputRow('tex.extraPath', '附加可执行路径（PATH）', '多个目录用系统路径分隔符隔开（如 Perl、Inkscape、Ghostscript 所在目录）', { mono: true, width: 360 })}
+        ${inputRow('tex.texinputs', '自定义 TEXINPUTS 搜索路径', '本地公共宏包或高校模板 .cls/.sty 所在目录', { mono: true, width: 360 })}
+        ${inputRow('tex.bibinputs', '自定义 BIBINPUTS 搜索路径', '公共 .bib 文献库所在目录', { mono: true, width: 360 })}
+        ${inputRow('tex.bstinputs', '自定义 BSTINPUTS 搜索路径', '公共 .bst 文献样式所在目录', { mono: true, width: 360 })}
         <div class="setting-row">
           <div class="setting-main"><div class="setting-name">重新探测</div><div class="setting-desc">修改安装路径或新装宏包后刷新环境信息</div></div>
           <div class="setting-control"><button class="btn btn-sm" id="setDetectTex">${icon('refresh')}检测 TeX 环境</button></div>
@@ -216,6 +223,7 @@ export function createSettingsUI() {
       ${group('缺失宏包自动安装')}
       <div class="setting-card">
         ${selectRow('build.autoInstallMissing', '安装策略', '', [['ask', '安装前询问'], ['auto', '自动下载安装并重连编译'], ['never', '仅提示不安装']])}
+        ${selectRow('build.miktexAutoInstall', 'MiKTeX 按需安装策略', '控制传给 MiKTeX 的 MIKTEX_AUTOINSTALL 环境变量', [['always', '允许 MiKTeX 自动按需安装（推荐）'], ['follow', '跟随上方安装策略'], ['never', '禁用 MiKTeX 自动安装']])}
         ${selectRow('build.mirror', 'CTAN 镜像源', '国内网络建议使用清华或中科大镜像', MIRRORS)}
       </div>
       ${group('宏包查询与安装')}

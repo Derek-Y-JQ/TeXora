@@ -3,12 +3,256 @@ const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
 const { run } = require('./run');
-const projectKey = root => path.resolve(root).replace(/\\/g, '/').toLowerCase();
+const { readTextFileSync } = require('./encoding');
+const projectKey = root => (root ? path.resolve(root).replace(/\\/g, '/').toLowerCase() : '');
 function codeEnvironment(store, env = {}) {
   const scripts = store.get('code.runtimeScripts', '');
   return scripts && fs.existsSync(scripts) ? { ...env, PATH: scripts + path.delimiter + (env.PATH || process.env.PATH || '') } : { ...env };
 }
-function mintedEnabled(store, root) { return !!root && !!store.get('code.mintedProjects', {})[projectKey(root)]; }
+function mintedEnabled(store, root) {
+  if (!store || typeof store.get !== 'function' || !root) return false;
+  const map = store.get('code.mintedProjects', {});
+  return Boolean(map && typeof map === 'object' && map[projectKey(root)]);
+}
+
+function shellEscapeEnabled(store, root) {
+  if (!store || typeof store.get !== 'function') return false;
+  const policy = store.get('build.shellEscape', 'ask') || 'ask';
+  if (policy === 'never') return false;
+  if (policy === 'always') return true;
+  if (!root) return false;
+  if (mintedEnabled(store, root)) return true;
+  const trusted = store.get('build.shellEscapeProjects', {});
+  return Boolean(trusted && typeof trusted === 'object' && trusted[projectKey(root)]);
+}
+
+function trustShellEscape(store, root) {
+  if (!store || typeof store.set !== 'function' || !root) return false;
+  const key = projectKey(root);
+  const existing = store.get('build.shellEscapeProjects', {});
+  const next = { ...(existing && typeof existing === 'object' ? existing : {}), [key]: true };
+  store.set('build.shellEscapeProjects', next);
+  return true;
+}
+
+const SHELL_ESCAPE_PACKAGES = new Set([
+  'minted',
+  'svg',
+  'epstopdf',
+  'gnuplottex',
+  'pythontex',
+  'asymptote',
+  'sagetex',
+  'auto-pst-pdf',
+  'graphviz',
+  'dot2texi',
+  'plantuml'
+]);
+
+const OUTPUT_DIR_SENSITIVE_PACKAGES = new Set([
+  'minted',
+  'svg',
+  'gnuplottex',
+  'pythontex',
+  'asymptote',
+  'sagetex',
+  'auto-pst-pdf'
+]);
+
+const PKG_RE = /\\(?:usepackage|RequirePackage)(?:\s*\[((?:[^\[\]{}]|\{[^{}]*\})*)\])?\s*\{([^}]+)\}/g;
+const TIKZ_LIB_RE = /\\usetikzlibrary\s*\{([^}]+)\}/g;
+const TIKZ_EXT_RE = /\\tikzexternalize\b/;
+const INPUT_RE = /\\(?:input|include)\s*\{([^}\r\n]+)\}/g;
+const MARKDOWN_SHELL_OPT_RE = /(?:^|,)\s*shellEscape(?:\s*=\s*true)?\s*(?:,|$)/i;
+
+const VERBATIM_ENVS = new Set(['verbatim', 'verbatim*', 'comment', 'lstlisting', 'Verbatim']);
+
+function stripLatexComments(text) {
+  const src = String(text || '').replace(/\r\n?/g, '\n');
+  const len = src.length;
+  let out = '';
+  let i = 0;
+
+  while (i < len) {
+    const ch = src[i];
+
+    // 1. Line comment: unescaped '%' (preceded by an even number of backslashes)
+    if (ch === '%') {
+      let bs = 0;
+      for (let j = i - 1; j >= 0 && src[j] === '\\'; j--) bs++;
+      if (bs % 2 === 0) {
+        while (i < len && src[i] !== '\n') i++;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    // 2. Backslash sequences: verbatim environments & inline \verb*?<delim>...<delim>
+    if (ch === '\\') {
+      let bsEnd = i;
+      while (bsEnd < len && src[bsEnd] === '\\') bsEnd++;
+      const bsCount = bsEnd - i;
+      if (bsCount % 2 === 0) {
+        out += src.slice(i, bsEnd);
+        i = bsEnd;
+        continue;
+      }
+      if (bsCount > 1) {
+        out += src.slice(i, bsEnd - 1);
+        i = bsEnd - 1;
+      }
+
+      // 2a. Verbatim-like environments (\begin{verbatim}...\end{verbatim}, etc.)
+      if (src.startsWith('\\begin', i)) {
+        let p = i + 6;
+        while (p < len && (src[p] === ' ' || src[p] === '\t')) p++;
+        if (p < len && src[p] === '{') {
+          const closeBrace = src.indexOf('}', p + 1);
+          if (closeBrace > p) {
+            const envName = src.slice(p + 1, closeBrace).trim();
+            if (VERBATIM_ENVS.has(envName)) {
+              const endTag = `\\end{${envName}}`;
+              const endIdx = src.indexOf(endTag, closeBrace + 1);
+              i = endIdx >= 0 ? endIdx + endTag.length : len;
+              continue;
+            }
+          }
+        }
+      }
+
+      // 2b. Inline \verb<delim>...<delim> and \verb*<delim>...<delim>
+      if (src.startsWith('\\verb', i)) {
+        let p = i + 5;
+        const isStar = p < len && src[p] === '*';
+        if (isStar) p++;
+        const validVerb = p < len && src[p] !== '\n' && (isStar || !/[a-zA-Z]/.test(src[p]));
+        if (validVerb) {
+          const delim = src[p];
+          p++;
+          while (p < len && src[p] !== delim && src[p] !== '\n') p++;
+          if (p < len && src[p] === delim) p++;
+          i = p;
+          continue;
+        }
+      }
+
+      out += '\\';
+      i++;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+function detectSpecialPackages(sourceText, rootDir = '') {
+  const shellEscape = new Set();
+  const outputDirSensitive = new Set();
+  const absRoot = rootDir ? path.resolve(rootDir) : '';
+  const realRoot = absRoot ? (() => { try { return fs.realpathSync(absRoot); } catch { return absRoot; } })() : '';
+  const visited = new Set();
+  const maxDepth = 3;
+  const maxFiles = 20;
+  const maxBytes = 512 * 1024;
+  let filesScanned = 0;
+
+  const isContainedRel = (rel) => rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+
+  const isInside = (file) => {
+    if (!absRoot) return false;
+    const rel = path.relative(absRoot, path.resolve(file));
+    if (!isContainedRel(rel)) return false;
+    try {
+      const realFile = fs.realpathSync(file);
+      const realRel = path.relative(realRoot, realFile);
+      return isContainedRel(realRel);
+    } catch {
+      return false;
+    }
+  };
+
+  const resolveInputFile = (target, currentDir) => {
+    if (!absRoot || !target || /[\\#]/.test(target)) return '';
+    const cleaned = target.trim();
+    if (!cleaned || cleaned.includes('\0')) return '';
+    const bases = currentDir && currentDir !== absRoot ? [absRoot, currentDir] : [absRoot];
+    for (const base of bases) {
+      const exact = path.resolve(base, cleaned);
+      const candidates = /\.(tex|ltx)$/i.test(exact) ? [exact] : [exact, `${exact}.tex`, `${exact}.ltx`];
+      for (const cand of candidates) {
+        if (!isInside(cand)) continue;
+        try {
+          const stat = fs.statSync(cand);
+          if (stat.isFile() && stat.size <= maxBytes) return cand;
+        } catch {}
+      }
+    }
+    return '';
+  };
+
+  const scan = (rawText, currentDir, depth) => {
+    const text = stripLatexComments(rawText);
+    PKG_RE.lastIndex = 0;
+    let m;
+    while ((m = PKG_RE.exec(text))) {
+      const opts = m[1] || '';
+      const pkgs = m[2].split(',').map((s) => s.trim()).filter(Boolean);
+      for (const pkg of pkgs) {
+        if (SHELL_ESCAPE_PACKAGES.has(pkg)) shellEscape.add(pkg);
+        if (OUTPUT_DIR_SENSITIVE_PACKAGES.has(pkg)) outputDirSensitive.add(pkg);
+        if (pkg === 'markdown' && MARKDOWN_SHELL_OPT_RE.test(opts)) {
+          shellEscape.add('markdown');
+        }
+      }
+    }
+
+    if (TIKZ_EXT_RE.test(text)) {
+      shellEscape.add('tikzexternalize');
+      outputDirSensitive.add('tikzexternalize');
+    }
+    TIKZ_LIB_RE.lastIndex = 0;
+    while ((m = TIKZ_LIB_RE.exec(text))) {
+      const libs = m[1].split(',').map((s) => s.trim()).filter(Boolean);
+      if (libs.includes('external')) {
+        shellEscape.add('tikzexternalize');
+        outputDirSensitive.add('tikzexternalize');
+      }
+    }
+
+    if (!absRoot || depth >= maxDepth || filesScanned >= maxFiles) return;
+    INPUT_RE.lastIndex = 0;
+    const targets = [];
+    while ((m = INPUT_RE.exec(text))) {
+      targets.push(m[1]);
+    }
+    for (const target of targets) {
+      if (filesScanned >= maxFiles) break;
+      const cand = resolveInputFile(target, currentDir);
+      if (!cand) continue;
+      let realCand = cand;
+      try { realCand = fs.realpathSync(cand); } catch {}
+      const key = process.platform === 'win32' ? realCand.toLowerCase() : realCand;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      filesScanned++;
+      try {
+        const subText = readTextFileSync(cand).text;
+        scan(subText, path.dirname(cand), depth + 1);
+      } catch {}
+    }
+  };
+
+  scan(sourceText, absRoot, 0);
+  return {
+    shellEscape: Array.from(shellEscape),
+    outputDirSensitive: Array.from(outputDirSensitive)
+  };
+}
 class CodeTools {
   constructor({ tex, store, userData, project }) { Object.assign(this, { tex, store, userData, project }); this.pending = null; }
   packages(kind, backend) { return kind === 'algorithm' ? ['algorithms', 'algorithmicx'] : [backend === 'minted' ? 'minted' : 'listings']; }
@@ -87,4 +331,12 @@ class CodeTools {
     return { ok:true, ready:true, verified:true, kind, backend };
   }
 }
-module.exports = { CodeTools, codeEnvironment, mintedEnabled };
+module.exports = {
+  CodeTools,
+  codeEnvironment,
+  mintedEnabled,
+  shellEscapeEnabled,
+  trustShellEscape,
+  detectSpecialPackages,
+  projectKey
+};
