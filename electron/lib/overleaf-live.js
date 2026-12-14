@@ -1425,6 +1425,7 @@ class OverleafLiveManager {
       engine,
       effectiveEngine: res?.effectiveEngine || engine,
       rootFile: this.rootFile,
+      shellEscapeRoot: mirrorDir,
       projectRoot: undefined,
       revision: undefined,
       problems

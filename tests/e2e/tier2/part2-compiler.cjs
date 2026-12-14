@@ -1548,6 +1548,92 @@ const tests = [
         assert.equal(ini2.length, 0, 'build 2 must NOT re-trigger -ini for blacklisted failed preamble hash');
       });
     }
+  },
+  {
+    id: 'F2.8-T2-06',
+    feature: 'F2.8',
+    features: ['F2.8', 'F2.10'],
+    name: 'latexmk "Nothing to do / All targets (build/main.pdf) are up-to-date" succeeds with older mtime PDF, honors $out_dir in inplace mode, and retries -g if target PDF is missing',
+    run: async () => {
+      await withCompilerScenario({
+        preset: 'texlive-full',
+        projectSubdir: 'Compound BSDE with Deep Signature/arxiv',
+        files: {
+          'main.tex': SIMPLE_DOC,
+          '.latexmkrc': "$pdf_mode = 1;\n$out_dir = 'build';\n"
+        },
+        settingsPatch: { 'build.engine': 'xelatex', 'build.recipe': 'auto', 'build.outputMode': 'inplace' }
+      }, async ({ toolchain, compiler, projectDir }) => {
+        // 1. Initial build produces build/main.pdf even when build.outputMode = 'inplace'
+        const res1 = await compiler.build();
+        const buildPdf = path.join(projectDir, 'build', 'main.pdf');
+        assert.equal(res1.ok, true, `initial latexmk build failed: ${res1.transcriptTail}`);
+        assert.equal(path.resolve(res1.pdf), path.resolve(buildPdf), 'must discover build/main.pdf even when outputMode=inplace');
+        assertValidPdf(res1.pdf, 'F2.8-T2-06 initial build/main.pdf');
+
+        // 2. Backdate build/main.pdf by 120s and make latexmk report "Nothing to do / All targets (build/main.pdf) are up-to-date"
+        const past = new Date(Date.now() - 120000);
+        await fsp.utimes(buildPdf, past, past);
+        // Remove root copy if any so we prove build/main.pdf itself is used
+        try { await fsp.rm(path.join(projectDir, 'main.pdf'), { force: true }); } catch {}
+        toolchain.clearTrace();
+        toolchain.updateConfig({ latexmkUpToDate: true });
+
+        const res2 = await compiler.build();
+        assert.equal(res2.ok, true, `up-to-date latexmk build MUST succeed; got ${JSON.stringify({ ok: res2.ok, problems: res2.problems, tail: res2.transcriptTail })}`);
+        assert.equal(res2.errorCount, 0, 'up-to-date latexmk build must have 0 errors');
+        assert.equal(path.resolve(res2.pdf), path.resolve(buildPdf), 'res2.pdf must point to build/main.pdf');
+        assertValidPdf(res2.previewPdf, 'F2.8-T2-06 up-to-date previewPdf');
+        assert.equal(findInvocations(toolchain.readTrace(), 'latexmk').length, 1, 'valid up-to-date PDF should not require -g retry');
+
+        // 3. If build/main.pdf is corrupted (0-byte) while latexmk says "Nothing to do", compiler retries with -g and regenerates valid PDF
+        await fsp.writeFile(buildPdf, Buffer.alloc(0));
+        toolchain.clearTrace();
+        const res3 = await compiler.build();
+        assert.equal(res3.ok, true, `corrupt up-to-date target should recover via latexmk -g; got ${res3.transcriptTail}`);
+        const mkCalls3 = findInvocations(toolchain.readTrace(), 'latexmk');
+        assert.equal(mkCalls3.length, 2, 'expected initial check + -g force rebuild');
+        assert.ok(mkCalls3[1].argv.includes('-g'), 'retry call must pass -g');
+        assertValidPdf(buildPdf, 'F2.8-T2-06 regenerated build/main.pdf');
+      });
+    }
+  },
+  {
+    id: 'F2.5-T2-06',
+    feature: 'F2.5',
+    features: ['F2.5'],
+    name: 'TeX Live "restricted \\write18 enabled." banner and epstopdf never trigger false needsShellEscape, and live/background flags are preserved in result',
+    run: async () => {
+      await withCompilerScenario({
+        preset: 'texlive-full',
+        config: {
+          customLogLines: [
+            ' restricted \\write18 enabled.',
+            'Package shellesc Info: Restricted shell escape is enabled on input line 15.',
+            'runsystem(repstopdf --outfile=fig-eps-converted-to.pdf fig.eps)...executed safely (allowed).',
+            'runsystem(uname -s > "main.w18")...disabled (restricted).'
+          ]
+        },
+        files: {
+          'main.tex': '\\documentclass{article}\n\\usepackage{graphicx,epstopdf}\n\\begin{document}\nHello IJCAI paper.\n\\end{document}\n'
+        },
+        settingsPatch: { 'build.engine': 'pdflatex', 'build.shellEscape': 'ask' }
+      }, async ({ toolchain, compiler }) => {
+        const liveRes = await compiler.build({ live: true, background: true });
+        assert.equal(liveRes.ok, true, `clean build failed: ${liveRes.transcriptTail}`);
+        assert.equal(liveRes.needsShellEscape, false, 'restricted \\write18 banner must NEVER set needsShellEscape=true');
+        assert.equal(liveRes.shellEscapePackages, undefined, 'shellEscapePackages must be omitted when needsShellEscape=false');
+        assert.equal(liveRes.live, true, 'result.live must reflect options.live');
+        assert.equal(liveRes.background, true, 'result.background must reflect options.background');
+
+        // Even if an unrelated ordinary TeX error occurs in a paper using \usepackage{epstopdf}, needsShellEscape stays false
+        toolchain.updateConfig({ ordinaryError: true });
+        const errRes = await compiler.build();
+        assert.equal(errRes.ok, false);
+        assert.equal(errRes.needsShellEscape, false, 'ordinary syntax error with epstopdf must NOT prompt for -shell-escape');
+        assert.equal(errRes.live, false);
+      });
+    }
   }
 ];
 

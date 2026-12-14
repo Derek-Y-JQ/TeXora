@@ -2211,11 +2211,12 @@ function handleBuildDone(result) {
     toast({ type: 'success', title: '编译成功', body: `${((result.duration || 0) / 1000).toFixed(1)}s`, timeout: 2600 });
   }
   // Shell-escape per-project trust prompt
-  if (result.needsShellEscape && !result.live && ctx.state.settings.build.shellEscape === 'ask' && ctx.state.project.root) {
-    const projKey = ctx.state.project.root.toLowerCase();
+  const shellTrustRoot = result.shellEscapeRoot || result.projectRoot || ctx.state.project.root;
+  if (result.needsShellEscape && !result.live && ctx.state.settings.build.shellEscape === 'ask' && shellTrustRoot) {
+    const projKey = String(shellTrustRoot).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     if (!promptedShellEscapeProjects.has(projKey)) {
       promptedShellEscapeProjects.add(projKey);
-      void promptTrustShellEscape(ctx.state.project.root, result.shellEscapePackages || []);
+      void promptTrustShellEscape(shellTrustRoot, result.shellEscapePackages || []);
     }
   }
   // Missing package / TeX file prompt (broad allowlist: .sty/.cls/.def/.fd/.bst/.tfm/...)

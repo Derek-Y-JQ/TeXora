@@ -935,6 +935,67 @@ async function testTexEnv() {
   }
 }
 
+async function testCompilerLatexmkAndShellEscape() {
+  const {
+    parseLatexmkrcText,
+    extractLatexmkTargetPdfs,
+    SHELL_ESCAPE_LOG_RE,
+    LATEXMK_UP_TO_DATE_RE
+  } = require('../electron/lib/compiler');
+
+  // 1. Standard TeX Live / LuaTeX / package Info banners must NEVER match SHELL_ESCAPE_LOG_RE
+  const benignLogs = [
+    'This is pdfTeX, Version 3.141592653-2.6-1.40.26 (TeX Live 2025)\n restricted \\write18 enabled.\nentering extended mode',
+    'This is XeTeX, Version 3.141592653-2.6-0.999996 (TeX Live 2025)\n \\write18 enabled.\nentering extended mode',
+    'Package shellesc Info: Restricted shell escape is enabled on input line 15.',
+    'Package pdftexcmds Info: \\pdf@shellescape is 2 on input line 98.',
+    'runsystem(repstopdf --outfile=fig-eps-converted-to.pdf fig.eps)...executed safely (allowed).',
+    'runsystem(uname -s > "main.w18")...disabled (restricted).',
+    'Overfull \\hbox (4.2pt too wide) in paragraph at lines 42--45\n[]\\OT1/cmr/m/n/10 Discussing --enable-write18 and -shell-escape flags in prose.'
+  ];
+  for (const log of benignLogs) {
+    assert.equal(SHELL_ESCAPE_LOG_RE.test(log), false, `benign log must NOT trigger SHELL_ESCAPE_LOG_RE:\n${log}`);
+  }
+
+  // 2. Genuine shell-escape errors/warnings MUST match SHELL_ESCAPE_LOG_RE
+  const genuineErrors = [
+    '! Package minted Error: You must invoke LaTeX with the -shell-escape flag.',
+    '! Package minted Error: You must invoke LaTeX with the --enable-write18 flag.',
+    '! Package auto-pst-pdf Error: "shell escape" (or "write18") is not enabled: auto-pst-pdf will not work!',
+    '! Package epstopdf Error: Shell escape feature is not enabled.',
+    'Package gnuplottex Warning: Shell escape not enabled, gnuplot will not be run.',
+    "! Package tikz Error: Sorry, the system call 'pdflatex -halt-on-error' did NOT result in a usable output file.\nFor pdflatex, this is 'pdflatex -shell-escape'.",
+    "! Package svg Error: File 'diagram_svg-tex.pdf' is missing.\nDid you run LaTeX with the -shell-escape flag?"
+  ];
+  for (const errLog of genuineErrors) {
+    assert.equal(SHELL_ESCAPE_LOG_RE.test(errLog), true, `genuine shell-escape diagnostic must match SHELL_ESCAPE_LOG_RE:\n${errLog}`);
+  }
+
+  // 3. latexmk up-to-date output & target PDF extraction (including paths with spaces)
+  const mkUpToDateOut = [
+    'Rc files read (in order):',
+    '  ./.latexmkrc',
+    'Latexmk: This is Latexmk, John Collins, 9 March 2026. Version 4.88.',
+    "Latexmk: Nothing to do for 'main.tex'.",
+    'Latexmk: All targets (build/main.pdf) are up-to-date'
+  ].join('\n');
+  assert.equal(LATEXMK_UP_TO_DATE_RE.test(mkUpToDateOut), true);
+  const baseWithSpaces = path.resolve('/tmp/Compound BSDE with Deep Signature/arxiv');
+  assert.deepEqual(
+    extractLatexmkTargetPdfs(mkUpToDateOut, baseWithSpaces),
+    [path.join(baseWithSpaces, 'build', 'main.pdf')]
+  );
+
+  // 4. parseLatexmkrcText supports our/my and ||= / //= and setsOutDir
+  const rc1 = parseLatexmkrcText("our $pdf_mode = 1; our $out_dir ||= 'build';\n");
+  assert.equal(rc1.pdfMode, 1);
+  assert.equal(rc1.outDir, 'build');
+  assert.equal(rc1.setsOutDir, true);
+  const rcDynamic = parseLatexmkrcText('$out_dir = "$ENV{BUILD_OUT}";\n');
+  assert.equal(rcDynamic.outDir, '');
+  assert.equal(rcDynamic.setsOutDir, true);
+}
+
 (async () => {
   await testFsops();
   await testSearchAndHistory();
@@ -942,6 +1003,7 @@ async function testTexEnv() {
   await testRun();
   await testCodeTools();
   await testTexEnv();
+  await testCompilerLatexmkAndShellEscape();
   console.log('test-fsops-and-texenv: PASS');
 })().catch((err) => {
   console.error(err);

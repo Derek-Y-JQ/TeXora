@@ -32,7 +32,8 @@ const AUX_EXT = new Set([
 ]);
 
 const PERL_MISSING_RE = /script engine could not be found|perl(?:\.exe)?\b[^\r\n]*(?:not found|not recognized|cannot find|no such file)|requires perl|can't locate\s+\S+\.pm|failed to find perl/i;
-const SHELL_ESCAPE_LOG_RE = /You must invoke LaTeX with the -shell-escape flag|shell escape is not enabled|Package (?:minted|svg|gnuplottex|pythontex|asymptote|sagetex|graphviz|plantuml) Error[^\r\n]*shell-escape|enable-write18|restricted \\write18|must be run with -shell-escape/i;
+const SHELL_ESCAPE_LOG_RE = /You must invoke LaTeX with (?:the )?--?(?:shell-escape|enable-write18)|(?:["']?shell[- ]escape["']?(?:\s*\(or\s*["']?\\?write\s*18["']?\))?|["']?\\?write\s*18["']?)\s+(?:feature\s+)?is\s+(?:not\s+enabled|disabled)|shell[- ]escape\s+not\s+enabled|didn't\s+enable\s+["']?shell[- ]escape["']?|(?:Package|Class)\s+[a-zA-Z0-9_-]+\s+Error\s*:[\s\S]{0,240}?(?:shell[- ]escape|enable-write18|write\s*18)|must be run with --?(?:shell-escape|enable-write18)/i;
+const LATEXMK_UP_TO_DATE_RE = /Latexmk:\s*(?:All targets\b[^\r\n]*\bare up-to-date\b|Nothing to do\b)/i;
 const BIBTEX_FATAL_OUTPUT_RE = /I couldn't open (?:file name|database file|style file)|Not writing to\b.*openout_any|Need exactly one file argument|Sorry---you've exceeded/i;
 const FMT_INCOMPATIBLE_RE = /\\(?:usepackage(?:\s*\[[^\]]*\])?\s*\{[^}]*\b(?:minted|fontspec|xeCJK|ctex|svg|pythontex|gnuplottex|asymptote|sagetex|auto-pst-pdf)\b|documentclass(?:\s*\[[^\]]*\])?\s*\{ctex|write18\b|dump\b|endofdump\b|tikzexternalize\b|usetikzlibrary\s*\{[^}]*\bexternal\b)/;
 
@@ -204,19 +205,42 @@ function parseLatexmkrcText(text) {
     return val;
   };
 
-  const pdfMode = lastInt(/^\s*\$pdf_mode\s*=\s*(\d+)\s*;?/gm);
-  const dviMode = lastInt(/^\s*\$dvi_mode\s*=\s*(\d+)\s*;?/gm);
-  const psMode = lastInt(/^\s*\$postscript_mode\s*=\s*(\d+)\s*;?/gm);
-  const outDir = lastStaticStr(/^\s*\$out_dir\s*=\s*(['"])([^'"\r\n]+)\1\s*;?/gm);
-  const auxDir = lastStaticStr(/^\s*\$aux_dir\s*=\s*(['"])([^'"\r\n]+)\1\s*;?/gm);
+  const pdfMode = lastInt(/(?:^|[;{])\s*(?:our\s+|my\s+)?\$pdf_mode\s*=\s*(\d+)\s*;?/gm);
+  const dviMode = lastInt(/(?:^|[;{])\s*(?:our\s+|my\s+)?\$dvi_mode\s*=\s*(\d+)\s*;?/gm);
+  const psMode = lastInt(/(?:^|[;{])\s*(?:our\s+|my\s+)?\$postscript_mode\s*=\s*(\d+)\s*;?/gm);
+  const outDir = lastStaticStr(/(?:^|[;{])\s*(?:our\s+|my\s+)?\$out_dir\s*(?:=|\|\|=|\/\/=)\s*(['"])([^'"\r\n]+)\1\s*;?/gm);
+  const auxDir = lastStaticStr(/(?:^|[;{])\s*(?:our\s+|my\s+)?\$aux_dir\s*(?:=|\|\|=|\/\/=)\s*(['"])([^'"\r\n]+)\1\s*;?/gm);
+  const setsOutDir = /(?:^|[;{])\s*(?:our\s+|my\s+)?\$out_dir\s*(?:=|\|\|=|\/\/=)/m.test(cleaned);
   return {
     pdfMode,
     dviMode,
     psMode,
     setsMode: pdfMode !== null || dviMode !== null || psMode !== null,
+    setsOutDir,
     outDir,
     auxDir
   };
+}
+
+function extractLatexmkTargetPdfs(output, baseDir) {
+  const text = String(output || '');
+  if (!text || !baseDir) return [];
+  const out = [];
+  const push = (raw) => {
+    const trimmed = String(raw || '').trim().replace(/^['"]|['"]$/g, '');
+    if (!trimmed || trimmed.includes('\0') || !/\.pdf$/i.test(trimmed)) return;
+    const resolved = path.resolve(baseDir, trimmed);
+    if (!out.some((p) => samePath(p, resolved))) out.push(resolved);
+  };
+  for (const m of text.matchAll(/Latexmk:\s*All targets\s*\(([^)\r\n]+)\)\s*are up-to-date/gi)) {
+    const inner = m[1].trim();
+    push(inner);
+    for (const token of inner.matchAll(/[^\s()"']+\.pdf/gi)) push(token[0]);
+  }
+  for (const m of text.matchAll(/Output written on\s+([^\r\n(]+\.pdf)\s*\(/gi)) {
+    push(m[1]);
+  }
+  return out;
 }
 
 function engineForPdfMode(pdfMode, fallback = 'xelatex') {
@@ -1098,7 +1122,7 @@ class Compiler {
     const parentRc = !samePath(rootDir, projectRoot) && !localRc && findRc(projectRoot);
     const projectRc = localRc || parentRc || '';
     const rcInfo = projectRc ? parseLatexmkrcText(await this._readSourceText(projectRc, 65536)) : {
-      pdfMode: null, dviMode: null, psMode: null, setsMode: false, outDir: '', auxDir: ''
+      pdfMode: null, dviMode: null, psMode: null, setsMode: false, setsOutDir: false, outDir: '', auxDir: ''
     };
 
     const latexmk = this.tex?.get?.('latexmk') || '';
@@ -1944,11 +1968,19 @@ class Compiler {
           }
         }
 
-        const rcOutDirAbs = !inPlace && rcInfo.outDir ? path.resolve(runCwd, rcInfo.outDir) : '';
-        if (rcOutDirAbs) {
+        const hasExtraOutDir = hasFlagPrefix(dedupedExtra, /^--?out(?:put-)?dir(?:ectory)?=/i);
+        const rcOutDirAbs = !hasExtraOutDir && rcInfo.outDir ? path.resolve(runCwd, rcInfo.outDir) : '';
+        const rcAuxDirAbs = !hasExtraOutDir && rcInfo.auxDir ? path.resolve(runCwd, rcInfo.auxDir) : '';
+        const isConfinedDir = (dir) => Boolean(
+          dir && (
+            samePath(dir, projectRoot) || isInsidePath(dir, projectRoot) ||
+            samePath(dir, runCwd) || isInsidePath(dir, runCwd)
+          )
+        );
+        if (rcOutDirAbs && isConfinedDir(rcOutDirAbs)) {
           await fsp.mkdir(rcOutDirAbs, { recursive: true }).catch(() => {});
         }
-        const useOutDirFlag = !inPlace && !rcOutDirAbs && !hasFlagPrefix(dedupedExtra, /^--?out(?:put-)?dir(?:ectory)?=/i);
+        const useOutDirFlag = !inPlace && !rcOutDirAbs && !rcInfo.setsOutDir && !hasExtraOutDir;
         const args = [
           ...modeFlags,
           ...(hasFlagPrefix(dedupedExtra, /^-synctex=/i) ? [] : ['-synctex=1']),
@@ -1960,7 +1992,7 @@ class Compiler {
           docArg
         ];
         if (projectRc) send('build:log', { chunk: `\n— latexmk · ${projectRc} —\n` });
-        const mkRes = await exec(latexmk, args, runCwd, 'latexmk', env, 'latexmk');
+        let mkRes = await exec(latexmk, args, runCwd, 'latexmk', env, 'latexmk');
 
         if (mkRes.code !== 0 && !mkRes.timedOut && PERL_MISSING_RE.test(mkRes.output || '')) {
           const mkStep = results[results.length - 1];
@@ -1976,17 +2008,36 @@ class Compiler {
           logDir = cache;
           if (!inPlace) await this._ensureCacheSubdirs(runCwd, cache, rootFile, sourceText);
           await runDirectPipeline(fallbackEngine);
-        } else if (rcOutDirAbs) {
-          const rcPdf = path.join(rcOutDirAbs, jobname + '.pdf');
-          const cwdPdf = path.join(runCwd, jobname + '.pdf');
-          if (fs.existsSync(rcPdf)) {
-            pdfPath = rcPdf;
-            logDir = rcOutDirAbs;
-          } else if (fs.existsSync(cwdPdf)) {
-            pdfPath = cwdPdf;
-            logDir = runCwd;
-          } else {
-            logDir = rcOutDirAbs;
+        } else {
+          const resolveLatexmkOutputs = (mkOutput) => {
+            const reportedPdfs = extractLatexmkTargetPdfs(mkOutput, runCwd).filter(
+              (p) => isConfinedDir(path.dirname(p)) || samePath(path.dirname(p), cache) || isInsidePath(p, cache)
+            );
+            const candidates = [
+              ...(cacheRetried ? [path.join(cache, jobname + '.pdf')] : []),
+              rcOutDirAbs ? path.join(rcOutDirAbs, jobname + '.pdf') : '',
+              ...reportedPdfs,
+              useOutDirFlag ? path.join(cache, jobname + '.pdf') : '',
+              path.join(runCwd, jobname + '.pdf')
+            ].filter(Boolean);
+            const found = candidates.find((p) => fs.existsSync(p));
+            if (found) {
+              pdfPath = found;
+              logDir = path.dirname(found);
+            } else if (!cacheRetried && rcOutDirAbs) {
+              pdfPath = path.join(rcOutDirAbs, jobname + '.pdf');
+              logDir = rcOutDirAbs;
+            }
+            if (!fs.existsSync(path.join(logDir, jobname + '.log')) && rcAuxDirAbs && fs.existsSync(path.join(rcAuxDirAbs, jobname + '.log'))) {
+              logDir = rcAuxDirAbs;
+            }
+          };
+          resolveLatexmkOutputs(mkRes.output);
+          if (mkRes.code === 0 && !mkRes.timedOut && /Latexmk:\s*Nothing to do\b/i.test(mkRes.output || '') && !isValidPdf(pdfPath)) {
+            const prevMk = results[results.length - 1];
+            if (prevMk) prevMk.recovered = true;
+            mkRes = await exec(latexmk, ['-g', ...args], runCwd, 'latexmk:force', env, 'latexmk');
+            resolveLatexmkOutputs(mkRes.output);
           }
         }
       } else {
@@ -2010,7 +2061,14 @@ class Compiler {
         pdfStat.mtimeMs === prePdfStat.mtimeMs &&
         pdfStat.size === prePdfStat.size &&
         pdfStat.ctimeMs === prePdfStat.ctimeMs;
-      const pdfFresh = Boolean(pdfStat.exists && pdfStat.mtimeMs >= started - 1500);
+      const latexmkUpToDate = Boolean(
+        lastTexStep &&
+        lastTexStep.kind === 'latexmk' &&
+        lastTexStep.code === 0 &&
+        !lastTexStep.timedOut &&
+        LATEXMK_UP_TO_DATE_RE.test(lastTexStep.detail || transcript)
+      );
+      const pdfFresh = Boolean(pdfStat.exists && (pdfStat.mtimeMs >= started - 1500 || latexmkUpToDate));
       const pdfValid = Boolean(pdfFresh && isValidPdf(pdfPath));
 
       let logText = '';
@@ -2081,10 +2139,11 @@ class Compiler {
       let shellEscapePackages;
       if (!shellEscapeActive) {
         const shellEscapeLogHit = SHELL_ESCAPE_LOG_RE.test(logText) || SHELL_ESCAPE_LOG_RE.test(transcript);
-        if (shellEscapeLogHit || (!ok && specialPkgs.shellEscape.length > 0)) {
-          let pkgs = specialPkgs.shellEscape.slice();
+        const strictShellPkgs = specialPkgs.shellEscape.filter((p) => p !== 'epstopdf');
+        if ((!ok && (shellEscapeLogHit || strictShellPkgs.length > 0)) || (shellEscapeLogHit && strictShellPkgs.length > 0)) {
+          let pkgs = (strictShellPkgs.length ? strictShellPkgs : specialPkgs.shellEscape).slice();
           if (!pkgs.length) {
-            const pm = (logText || transcript).match(/Package\s+([a-zA-Z0-9_-]+)\s+Error[^\r\n]*shell-escape/i);
+            const pm = (logText || transcript).match(/(?:Package|Class)\s+([a-zA-Z0-9_-]+)\s+(?:Error|Warning)[\s\S]{0,240}?(?:shell[- ]escape|enable-write18|write\s*18)/i);
             pkgs = pm ? [pm[1].toLowerCase()] : ['shell-escape'];
           }
           needsShellEscape = true;
@@ -2154,6 +2213,8 @@ class Compiler {
       const result = {
         ok,
         partialOk,
+        live: Boolean(options.live),
+        background: Boolean(options.background),
         engine: actualRecipe === 'latexmk' ? 'latexmk' : effectiveEngine,
         effectiveEngine,
         effectiveBib,
@@ -2203,6 +2264,8 @@ class Compiler {
       const result = {
         ok: false,
         partialOk: false,
+        live: Boolean(options.live),
+        background: Boolean(options.background),
         engine: actualRecipe === 'latexmk' ? 'latexmk' : effectiveEngine,
         effectiveEngine,
         effectiveBib,
@@ -3262,5 +3325,8 @@ module.exports = {
   splitArgs,
   extractPrecompilablePreamble,
   parseLatexmkrcText,
-  isOutputDirPathError
+  extractLatexmkTargetPdfs,
+  isOutputDirPathError,
+  SHELL_ESCAPE_LOG_RE,
+  LATEXMK_UP_TO_DATE_RE
 };

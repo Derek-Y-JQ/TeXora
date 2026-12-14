@@ -1023,6 +1023,7 @@ async function runTexEngine({ tool, argv, cwd, config, configPath, statePath }) 
   const isDvi = DVI_ENGINES.has(tool);
   const logLines = [
     `This is ${tool}, Version 3.141592653 (TeX Live 2025)`,
+    shellEscape ? ' \\write18 enabled.' : ' restricted \\write18 enabled.',
     `(./${docBaseName}`
   ];
   if (warnings.length > 0) logLines.push(...warnings);
@@ -1216,6 +1217,7 @@ async function runLatexmk({ argv, cwd, config, binDir, statePath }) {
   let jobnameOpt = '';
   let shellEscape = false;
   let fileLineError = false;
+  let forceRebuild = false;
   let cliEngineFlag = '';
   let docArg = '';
   const extraArgsAfterDoc = [];
@@ -1252,6 +1254,10 @@ async function runLatexmk({ argv, cwd, config, binDir, statePath }) {
     }
     if (a === '-file-line-error' || a === '--file-line-error') {
       fileLineError = true;
+      continue;
+    }
+    if (a === '-g' || a === '-gg') {
+      forceRebuild = true;
       continue;
     }
     if (['-pdf', '-xelatex', '-lualatex', '-pdfdvi', '-pdfps', '-dvi', '-ps'].includes(a)) {
@@ -1352,6 +1358,19 @@ async function runLatexmk({ argv, cwd, config, binDir, statePath }) {
     outputs.push(`${jobname}.log`);
     process.stdout.write(msg);
     return { exitCode: 1, outDir: resolvedOutDir, docArg, extraArgsAfterDoc, outputs };
+  }
+
+  if (config.latexmkUpToDate && !forceRebuild) {
+    const relPdf = (path.relative(cwd, path.join(resolvedOutDir, `${jobname}.pdf`)) || `${jobname}.pdf`).split(path.sep).join('/');
+    const msg = [
+      'Rc files read (in order):',
+      '  ./.latexmkrc',
+      'Latexmk: This is Latexmk, John Collins, 9 March 2026. Version 4.88.',
+      `Latexmk: Nothing to do for '${docArg}'.`,
+      `Latexmk: All targets (${relPdf}) are up-to-date`
+    ].join('\n') + '\n';
+    process.stdout.write(msg);
+    return { exitCode: 0, outDir: resolvedOutDir, docArg, extraArgsAfterDoc, outputs };
   }
 
   const pass = getNextPassNumber(statePath, resolvedOutDir, jobname);
