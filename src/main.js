@@ -26,6 +26,7 @@ import { createAI } from './js/ai.js';
 import { parseBib } from './js/bib.js';
 import { beautify, normalizePunctuation, applyDisplayStyle, splitLines, ENVIRONMENTS } from './js/latex.js';
 import { renderMarkdown } from './js/markdown.js';
+import { parseFindQuery, computeFindMatches, computeSingleReplacement, computeReplaceAll } from './js/find-engine.js';
 import {
   $, $$, el, icon, escapeHtml, toast, joinPath, baseName, extOf, relPath, isPathInside, debounce, clamp, textStats, formatBytes, copyText, openMenu, openPopover, fileIcon } from './js/util.js';
 
@@ -52,6 +53,9 @@ let autosaveTimers = new Map();
 let liveTimer = null;
 let problemsTab = 'all';
 let problemsOpen = false;
+let problemCursor = -1;
+const pendingExternalPaths = new Set();
+const externalConflicts = new Map();
 let lastPages = [];
 let buildStartedAt = 0;
 let dirtyStatusTimer = null;
@@ -384,7 +388,19 @@ function wireStatusbar() {
 }
 
 /* -------------------------------------------------------------- find bar */
-const findState = { matches: [], index: 0, open: false, replace: false, caseSensitive: false, decor: null, timer: 0 };
+const findState = {
+  matches: [],
+  index: 0,
+  open: false,
+  replace: false,
+  caseSensitive: false,
+  wholeWord: false,
+  regex: false,
+  inSelection: false,
+  selectionRange: null,
+  decor: null,
+  timer: 0
+};
 
 function findBarEl() { return $('#findBar'); }
 
@@ -393,6 +409,39 @@ function ensureFindDecor() {
     findState.decor = ctx.editor.editor.createDecorationsCollection([]);
   }
   return findState.decor;
+}
+
+function syncFindToggleButtons() {
+  const map = [
+    ['#findCase', findState.caseSensitive],
+    ['#findWord', findState.wholeWord],
+    ['#findRegex', findState.regex],
+    ['#findInSelection', findState.inSelection]
+  ];
+  for (const [sel, active] of map) {
+    const btn = $(sel);
+    if (!btn) continue;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function captureFindSelectionScope() {
+  const ed = ctx.editor?.editor;
+  const model = ctx.editor?.model;
+  if (!ed || !model) {
+    findState.selectionRange = null;
+    return null;
+  }
+  const sel = ed.getSelection();
+  if (!sel || sel.isEmpty()) {
+    findState.selectionRange = null;
+    return null;
+  }
+  const start = model.getOffsetAt({ lineNumber: sel.startLineNumber, column: sel.startColumn });
+  const end = model.getOffsetAt({ lineNumber: sel.endLineNumber, column: sel.endColumn });
+  findState.selectionRange = end > start ? { start, end } : null;
+  return findState.selectionRange;
 }
 
 function openFind(replaceMode = false) {
@@ -407,8 +456,19 @@ function openFind(replaceMode = false) {
     const sel = ed.getSelection();
     if (sel && !sel.isEmpty()) {
       const txt = ed.getModel().getValueInRange(sel);
-      if (txt && !txt.includes('\n') && txt.length < 160) $('#findInput').value = txt;
+      if (txt && txt.includes('\n')) {
+        captureFindSelectionScope();
+        findState.inSelection = Boolean(findState.selectionRange);
+      } else if (txt && txt.length < 160) {
+        $('#findInput').value = txt;
+        findState.inSelection = false;
+        findState.selectionRange = null;
+      }
+    } else if (findState.inSelection) {
+      findState.inSelection = false;
+      findState.selectionRange = null;
     }
+    syncFindToggleButtons();
     $('#findInput').focus();
     $('#findInput').select();
   }
@@ -419,28 +479,33 @@ function closeFind() {
   const bar = findBarEl();
   if (!bar) return;
   findState.open = false;
+  findState.inSelection = false;
+  findState.selectionRange = null;
+  syncFindToggleButtons();
   bar.classList.remove('open');
   ensureFindDecor()?.clear();
   findState.matches = [];
   ctx.editor?.editor?.focus();
 }
 
+function findOptions() {
+  return {
+    caseSensitive: findState.caseSensitive,
+    regex: findState.regex,
+    wholeWord: findState.wholeWord,
+    selectionOffsetRange: findState.inSelection ? findState.selectionRange : null
+  };
+}
+
 function findQueryInfo() {
-  const raw = $('#findInput').value;
-  const m = raw.match(/^\/(.*)\/([gimsuy]*)$/);
-  if (m) {
-    let flags = m[2] || 'gi';
-    if (findState.caseSensitive) flags = flags.replace(/i/g, '');
-    else if (!flags.includes('i')) flags += 'i';
-    if (!flags.includes('g')) flags += 'g';
-    return { query: m[1], regex: true, flags };
-  }
-  return { query: raw, regex: false, flags: findState.caseSensitive ? 'g' : 'gi' };
+  return parseFindQuery($('#findInput').value, findOptions());
 }
 
 function runFind(keep = false) {
   if (!ctx.editor?.model) return;
-  const info = findQueryInfo();
+  const model = ctx.editor.model;
+  const raw = $('#findInput').value;
+  const info = parseFindQuery(raw, findOptions());
   const bar = findBarEl();
   if (!bar) return;
   if (!info.query) {
@@ -451,21 +516,12 @@ function runFind(keep = false) {
   }
   let matches = [];
   try {
-    if (info.regex) {
-      const re = new RegExp(info.query, info.flags.includes('g') ? info.flags : info.flags + 'g');
-      const text = ctx.editor.model.getValue();
-      let mm;
-      while ((mm = re.exec(text))) {
-        if (!mm[0]) { re.lastIndex++; continue; }
-        const before = text.slice(0, mm.index);
-        const line = before.split('\n').length;
-        const col = mm.index - before.lastIndexOf('\n');
-        matches.push({ range: { startLineNumber: line, startColumn: col, endLineNumber: line, endColumn: col + mm[0].length } });
-        if (matches.length > 5000) break;
-      }
-    } else {
-      matches = ctx.editor.model.findMatches(info.query, false, false, findState.caseSensitive, null, false).map((x) => x.range);
-    }
+    const spans = computeFindMatches(model.getValue(), raw, findOptions());
+    matches = spans.map(({ startOffset, endOffset }) => {
+      const start = model.getPositionAt(startOffset);
+      const end = model.getPositionAt(endOffset);
+      return new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column);
+    });
   } catch (err) {
     toast({ type: 'error', title: '查找表达式无效', body: err.message, timeout: 2200 });
     return;
@@ -501,14 +557,8 @@ function stepFind(delta) {
 }
 
 function replacementForMatch(range) {
-  const info = findQueryInfo();
   const text = ctx.editor.model.getValueInRange(range);
-  const replacement = $('#findReplace').value;
-  if (!info.regex) return replacement;
-  try {
-    const re = new RegExp(info.query, (info.flags || 'gi').replace('g', ''));
-    return text.replace(re, replacement);
-  } catch { return replacement; }
+  return computeSingleReplacement(text, $('#findInput').value, $('#findReplace').value, findOptions());
 }
 
 function replaceCurrent() {
@@ -517,35 +567,42 @@ function replaceCurrent() {
   if (!findState.matches.length) return;
   const range = findState.matches[findState.index];
   const text = replacementForMatch(range);
+  const deltaLen = text.length - ctx.editor.model.getValueInRange(range).length;
   ctx.editor.editor.executeEdits('find-replace', [{ range, text }]);
+  if (findState.inSelection && findState.selectionRange) {
+    findState.selectionRange = {
+      start: findState.selectionRange.start,
+      end: Math.max(findState.selectionRange.start, findState.selectionRange.end + deltaLen)
+    };
+  }
   runFind(true);
 }
 
 function replaceAllLocal() {
   if (!ctx.editor?.model) return;
+  const raw = $('#findInput').value;
   const info = findQueryInfo();
   if (!info.query) return;
   const replacement = $('#findReplace').value;
   const model = ctx.editor.model;
   const text = model.getValue();
-  let next = text;
-  let count = 0;
+  let res;
   try {
-    if (info.regex) {
-      const re = new RegExp(info.query, info.flags.includes('g') ? info.flags : info.flags + 'g');
-      count = (text.match(re) || []).length;
-      next = text.replace(re, replacement);
-    } else {
-      const re = new RegExp(info.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), findState.caseSensitive ? 'g' : 'gi');
-      count = (text.match(re) || []).length;
-      next = text.replace(re, () => replacement);
-    }
+    res = computeReplaceAll(text, raw, replacement, findOptions());
   } catch (err) {
     return toast({ type: 'error', title: '替换失败', body: err.message });
   }
-  if (!count) return toast({ type: 'info', title: '没有匹配项' });
-  model.pushEditOperations([], [{ range: model.getFullModelRange(), text: next }], () => null);
-  toast({ type: 'success', title: '已替换 ' + count + ' 处（当前文件）' });
+  if (!res.count) return toast({ type: 'info', title: '没有匹配项' });
+  const scopeLabel = findState.inSelection && findState.selectionRange ? '选区' : '当前文件';
+  model.pushEditOperations([], [{ range: model.getFullModelRange(), text: res.text }], () => null);
+  if (findState.inSelection && findState.selectionRange) {
+    const delta = res.text.length - text.length;
+    findState.selectionRange = {
+      start: findState.selectionRange.start,
+      end: Math.max(findState.selectionRange.start, findState.selectionRange.end + delta)
+    };
+  }
+  toast({ type: 'success', title: `已替换 ${res.count} 处（${scopeLabel}）` });
   runFind(false);
 }
 
@@ -569,7 +626,32 @@ function wireFindBar() {
   $('#findPrev').addEventListener('click', () => stepFind(-1));
   $('#findCase').addEventListener('click', () => {
     findState.caseSensitive = !findState.caseSensitive;
-    $('#findCase').classList.toggle('active', findState.caseSensitive);
+    syncFindToggleButtons();
+    runFind(false);
+  });
+  $('#findWord')?.addEventListener('click', () => {
+    findState.wholeWord = !findState.wholeWord;
+    syncFindToggleButtons();
+    runFind(false);
+  });
+  $('#findRegex')?.addEventListener('click', () => {
+    findState.regex = !findState.regex;
+    syncFindToggleButtons();
+    runFind(false);
+  });
+  $('#findInSelection')?.addEventListener('click', () => {
+    if (!findState.inSelection) {
+      const scope = captureFindSelectionScope();
+      if (!scope) {
+        toast({ type: 'info', title: '请先在编辑器中选中一段文本' });
+        return;
+      }
+      findState.inSelection = true;
+    } else {
+      findState.inSelection = false;
+      findState.selectionRange = null;
+    }
+    syncFindToggleButtons();
     runFind(false);
   });
   $('#findClose').addEventListener('click', closeFind);
@@ -582,7 +664,7 @@ function wireFindBar() {
   $('#findReplaceAll').addEventListener('click', replaceAllLocal);
   window.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
-    if (!mod) return;
+    if (!mod || e.shiftKey || e.altKey) return;
     const key = String(e.key || '').toLowerCase();
     if (key !== 'f' && key !== 'h') return;
     if (document.querySelector('#modalLayer .modal, #paletteLayer .palette')) return;
@@ -1589,6 +1671,7 @@ async function openDocument(path, opts = {}) {
   setEmptyState(false);
   renderTabs();
   renderBreadcrumbs();
+  renderExternalConflictBanner();
   updateDocumentMetaStatus(doc);
   updateStats();
   ctx.editor.doParse();
@@ -1656,6 +1739,10 @@ async function saveDocumentNow(path, { silent = false } = {}) {
   doc.dirty = doc.model.getValue() !== text;
   doc.savedText = text;
   doc.mtime = res.mtime;
+  if (typeof externalConflicts !== 'undefined') {
+    externalConflicts.delete(path);
+    renderExternalConflictBanner();
+  }
   if (ctx.state.settings.files.historyEnabled) await api.history.snapshot(path, text, 'save');
   renderTabs();
   if (!silent) {
@@ -1697,6 +1784,7 @@ async function closeDocument(path = ctx.state.activePath) {
   const paths = Array.from(ctx.state.docs.keys());
   const idx = paths.indexOf(path);
   ctx.state.docs.delete(path);
+  externalConflicts.delete(path);
   try {
     doc.model.dispose();
   } catch {}
@@ -1721,11 +1809,13 @@ async function closeDocument(path = ctx.state.activePath) {
     }
   }
   renderTabs();
+  renderExternalConflictBanner();
 }
 
 function closeAllDocuments() {
   for (const timer of autosaveTimers.values()) clearTimeout(timer);
   autosaveTimers.clear();
+  externalConflicts.clear();
   for (const [path, doc] of ctx.state.docs) {
     try {
       doc.model.dispose();
@@ -1736,6 +1826,67 @@ function closeAllDocuments() {
   ctx.editor.editor.setModel(null);
   ctx.editor.model = null;
   ctx.editor.activeDoc = null;
+  renderExternalConflictBanner();
+}
+
+function remapOpenDocPaths(oldPath, newPath) {
+  if (!oldPath || !newPath || oldPath === newPath) return 0;
+  const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const oldNorm = norm(oldPath);
+  const oldClean = String(oldPath).replace(/[\\/]+$/, '');
+  const newClean = String(newPath).replace(/[\\/]+$/, '');
+  const matches = (p) => {
+    const n = norm(p);
+    return n === oldNorm || n.startsWith(oldNorm + '/');
+  };
+  const remap = (p) => {
+    const n = norm(p);
+    if (n === oldNorm) return newClean;
+    const suffix = String(p).slice(oldClean.length);
+    return newClean + suffix;
+  };
+
+  let remapped = 0;
+  const entries = Array.from(ctx.state.docs.entries());
+  for (const [p, doc] of entries) {
+    if (!matches(p)) continue;
+    const nextPath = remap(p);
+    ctx.state.docs.delete(p);
+    doc.path = nextPath;
+    doc.name = baseName(nextPath);
+    ctx.state.docs.set(nextPath, doc);
+    if (autosaveTimers.has(p)) {
+      clearTimeout(autosaveTimers.get(p));
+      autosaveTimers.delete(p);
+      if (doc.dirty) scheduleAutosave(doc);
+    }
+    if (externalConflicts.has(p)) {
+      const c = externalConflicts.get(p);
+      externalConflicts.delete(p);
+      externalConflicts.set(nextPath, { ...c, path: nextPath });
+    }
+    if (ctx.state.activePath === p) {
+      ctx.state.activePath = nextPath;
+    }
+    try {
+      if (doc.model && ctx.editor?.languageFor) {
+        monaco.editor.setModelLanguage(doc.model, ctx.editor.languageFor(nextPath));
+      }
+    } catch {}
+    remapped += 1;
+  }
+
+  if (ctx.state.project.rootFile && matches(ctx.state.project.rootFile)) {
+    ctx.state.project.rootFile = remap(ctx.state.project.rootFile);
+    const rn = $('#sbRootName');
+    if (rn) rn.textContent = baseName(ctx.state.project.rootFile);
+  }
+  if (remapped > 0) {
+    renderTabs();
+    renderBreadcrumbs();
+    renderExternalConflictBanner();
+  }
+  return remapped;
 }
 
 async function reloadDocument(path = ctx.state.activePath) {
@@ -2146,6 +2297,7 @@ function handleBuildDone(result) {
   ctx.state.build.result = result;
   ctx.state.build.state = result.ok ? 'ok' : 'error';
   ctx.state.problems = [...(result.problems || [])];
+  problemCursor = -1;
   if(!result.ok&&!result.partialOk&&!ctx.state.problems.some(p=>p.severity==='error'))ctx.state.problems.push({severity:'error',file:result.rootFile||ctx.state.project.rootFile,line:0,message:result.error||'编译未成功，请查看原始日志末尾',source:'texora'});
   const errorCount=ctx.state.problems.filter(p=>p.severity==='error').length;
   if(!result.ok)ctx.state.log+='\n— 本次失败的日志末尾 —\n'+(result.transcriptTail||result.error||'未收到排版日志，请检查引擎与文件写入权限。')+'\n';
@@ -2278,6 +2430,60 @@ function openProblems(open = true) {
 
 function toggleProblems() {
   openProblems(!problemsOpen);
+}
+
+async function stepProblem(delta = 1) {
+  const all = ctx.state.problems || [];
+  const errors = all.filter((p) => p.severity === 'error');
+  const navList = errors.length ? errors : all;
+  if (!navList.length) {
+    toast({ type: 'info', title: '没有编译错误或问题', timeout: 1800 });
+    return;
+  }
+  if (problemCursor < 0 || problemCursor >= navList.length) {
+    problemCursor = delta >= 0 ? 0 : navList.length - 1;
+  } else {
+    problemCursor = ((problemCursor + delta) % navList.length + navList.length) % navList.length;
+  }
+  const p = navList[problemCursor];
+  if (!p) return;
+
+  if (p.file && p.file !== ctx.state.activePath) {
+    if (isOverleafLivePath(p.file)) {
+      await gotoLocation({ file: p.file, line: p.line || 1, column: p.column || 1, flash: true });
+    } else {
+      const st = await api.fs.stat(p.file);
+      if (st.ok && !st.dir) {
+        await gotoLocation({ file: p.file, line: p.line || 1, column: p.column || 1, flash: true });
+      } else {
+        toast({ type: 'info', title: '无法定位', body: p.message || '该问题没有可跳转的源码位置' });
+        return;
+      }
+    }
+  } else {
+    await gotoLocation({ line: p.line || 1, column: p.column || 1, flash: true });
+  }
+
+  // Highlight active row in problems panel if visible
+  const body = $('#problemsBody');
+  if (problemsOpen && body && problemsTab !== 'log') {
+    const visibleList = ctx.state.problems.filter((item) => problemsTab === 'all' || item.severity === problemsTab);
+    const visIdx = visibleList.indexOf(p);
+    for (const row of $$('.problem-row', body)) {
+      const isMatch = Number(row.dataset.i) === visIdx;
+      row.classList.toggle('active', isMatch);
+      if (isMatch) row.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  const label = errors.length ? '错误' : '问题';
+  const loc = `${p.file ? baseName(p.file) : ''}${p.line ? ':' + p.line : ''}`;
+  toast({
+    type: p.severity === 'error' ? 'error' : 'info',
+    title: `${label} ${problemCursor + 1}/${navList.length}${loc ? ' · ' + loc : ''}`,
+    body: String(p.message || '').slice(0, 140),
+    timeout: 2600
+  });
 }
 
 function renderProblems() {
@@ -2838,26 +3044,136 @@ function restorePdfPane() {
 }
 
 /* --------------------------------------------------------------- external fs */
-const onExternalChange = debounce(async (payload) => {
+function normalizeFsPathKey(p) {
+  const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  return info?.platform === 'win32' ? s.toLowerCase() : s;
+}
+
+function applyExternalDiskReload(docPath, conflict) {
+  const doc = ctx.state.docs.get(docPath);
+  if (!doc || !conflict) return;
+  doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: conflict.diskText }], () => null);
+  doc.savedText = conflict.diskText;
+  doc.mtime = conflict.diskMtime;
+  doc.dirty = false;
+  if (conflict.diskEncoding) doc.encoding = conflict.diskEncoding;
+  if (conflict.diskBom !== undefined) doc.bom = Boolean(conflict.diskBom);
+  if (conflict.diskEol) doc.eol = conflict.diskEol;
+  externalConflicts.delete(docPath);
+  renderTabs();
+  renderExternalConflictBanner();
+  if (ctx.state.activePath === docPath) {
+    updateDocumentMetaStatus(doc);
+    ctx.editor.doParse();
+    updateStats();
+  }
+}
+
+function renderExternalConflictBanner() {
+  const bar = $('#externalConflictBar');
+  if (!bar) return;
+  const active = ctx.state.activePath;
+  const conflict = active ? externalConflicts.get(active) : null;
+  const doc = active ? ctx.state.docs.get(active) : null;
+  if (!conflict || !doc || doc.isOverleafLive) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  bar.classList.remove('hidden');
+  bar.innerHTML = `
+    ${icon('alert')}
+    <span class="ext-conflict-msg">「${escapeHtml(doc.name)}」已被外部程序修改，当前标签页存在未保存更改。</span>
+    <span class="ext-conflict-actions">
+      <button class="btn btn-tiny btn-primary" id="extConflictReload">重新加载</button>
+      <button class="btn btn-tiny" id="extConflictKeep">保留我的</button>
+      <button class="btn btn-tiny" id="extConflictDiff">对比</button>
+    </span>`;
+  bar.querySelector('#extConflictReload')?.addEventListener('click', () => {
+    applyExternalDiskReload(active, conflict);
+    toast({ type: 'success', title: '已从磁盘重新加载', body: doc.name });
+  });
+  bar.querySelector('#extConflictKeep')?.addEventListener('click', () => {
+    doc.mtime = conflict.diskMtime;
+    externalConflicts.delete(active);
+    renderExternalConflictBanner();
+  });
+  bar.querySelector('#extConflictDiff')?.addEventListener('click', () => {
+    ctx.dialogs.showDiff({
+      title: `外部修改对比 · ${doc.name}`,
+      subtitle: '左侧为磁盘最新内容，右侧为当前未保存编辑',
+      left: conflict.diskText,
+      right: doc.model.getValue(),
+      leftLabel: '磁盘最新内容',
+      rightLabel: '当前未保存内容',
+      onRestore: () => {
+        applyExternalDiskReload(active, conflict);
+        toast({ type: 'success', title: '已从磁盘重新加载', body: doc.name });
+      }
+    });
+  });
+}
+
+const flushExternalChanges = debounce(async () => {
+  const changedPaths = Array.from(pendingExternalPaths);
+  pendingExternalPaths.clear();
   clearMathPreviewCache();
   refreshOutlineSoon();
   if (!ctx.state.project.root) return;
   await ctx.sidebar.refreshFiles();
   await refreshAssets();
-  const doc = ctx.state.docs.get(payload.file);
-  if (doc && !doc.dirty) {
-    const st = await api.fs.stat(payload.file);
-    if (st.ok && st.mtime > doc.mtime) {
-      const res = await api.fs.read(payload.file);
-      if (res.ok) {
-        doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: res.text }], () => null);
-        doc.savedText = res.text;
-        doc.mtime = res.mtime;
-        renderTabs();
-      }
+  if (!changedPaths.length) return;
+
+  const changedNorm = new Set(changedPaths.map(normalizeFsPathKey));
+  let tabsChanged = false;
+  for (const [docPath, doc] of ctx.state.docs) {
+    if (doc.isOverleafLive) continue;
+    if (!changedNorm.has(normalizeFsPathKey(docPath))) continue;
+    const st = await api.fs.stat(docPath);
+    if (!st.ok || st.mtime <= doc.mtime) continue;
+    const res = await api.fs.read(docPath);
+    if (!res.ok || res.binary) continue;
+    if (res.text === doc.model.getValue()) {
+      doc.mtime = res.mtime;
+      doc.savedText = res.text;
+      doc.dirty = false;
+      externalConflicts.delete(docPath);
+      tabsChanged = true;
+      continue;
+    }
+    if (!doc.dirty) {
+      doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: res.text }], () => null);
+      doc.savedText = res.text;
+      doc.mtime = res.mtime;
+      doc.dirty = false;
+      externalConflicts.delete(docPath);
+      tabsChanged = true;
+    } else {
+      externalConflicts.set(docPath, {
+        path: docPath,
+        diskText: res.text,
+        diskMtime: res.mtime,
+        diskEncoding: res.encoding,
+        diskBom: res.bom,
+        diskEol: res.eol
+      });
+      tabsChanged = true;
     }
   }
+  if (tabsChanged) renderTabs();
+  renderExternalConflictBanner();
 }, 400);
+
+function onExternalChange(payload) {
+  if (Array.isArray(payload?.files)) {
+    for (const f of payload.files) {
+      if (f) pendingExternalPaths.add(f);
+    }
+  } else if (payload?.file) {
+    pendingExternalPaths.add(payload.file);
+  }
+  flushExternalChanges();
+}
 
 /* ------------------------------------------------------------------ capture */
 async function applyCaptureView() {
@@ -2973,6 +3289,7 @@ ctx.app = {
   saveDocument,
   saveAll,
   closeDocument,
+  remapOpenDocPaths,
   reloadDocument,
   reloadOpenDocuments,
   openFind,
@@ -2984,6 +3301,7 @@ ctx.app = {
   stopBuild,
   cleanBuild,
   toggleProblems,
+  stepProblem,
   setEngine: (engine) => {
     api.settings.set('build.engine', engine);
     ctx.state.settings.build.engine = engine;

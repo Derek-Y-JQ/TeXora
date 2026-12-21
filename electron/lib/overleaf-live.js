@@ -3,7 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
-const { OTClient } = require('./overleaf-ot');
+const { OTClient, diffToOp, transform } = require('./overleaf-ot');
 const { replaceFile } = require('./atomic-file');
 
 function normalizeAccess(raw) {
@@ -581,14 +581,18 @@ class OverleafLiveManager {
       });
     }
 
-    ipcMain.handle('overleaf-bridge:handshake', onHandshake);
-    ipcMain.on('overleaf-bridge:event', onEvent);
-
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       try { webRequest?.onBeforeRequest?.(filter, null); } catch {}
       try { ipcMain.removeHandler('overleaf-bridge:handshake'); } catch {}
       try { ipcMain.removeListener('overleaf-bridge:event', onEvent); } catch {}
     };
+
+    try { ipcMain.removeHandler('overleaf-bridge:handshake'); } catch {}
+    ipcMain.handle('overleaf-bridge:handshake', onHandshake);
+    ipcMain.on('overleaf-bridge:event', onEvent);
 
     win.on('closed', () => {
       cleanup();
@@ -600,15 +604,21 @@ class OverleafLiveManager {
       }
     });
 
-    await win.loadURL(`${ORIGIN}/project/${projectId}`);
-    const landed = new URL(win.webContents.getURL());
-    if (landed.origin !== ORIGIN || landed.pathname !== `/project/${projectId}`) {
-      cleanup();
-      if (!win.isDestroyed()) win.close();
-      throw new Error('Overleaf 登录已过期或无权访问该项目，请先重新登录');
-    }
+    try {
+      await win.loadURL(`${ORIGIN}/project/${projectId}`);
+      const landed = new URL(win.webContents.getURL());
+      if (landed.origin !== ORIGIN || landed.pathname !== `/project/${projectId}`) {
+        throw new Error('Overleaf 登录已过期或无权访问该项目，请先重新登录');
+      }
 
-    await win.webContents.executeJavaScript(buildBridgeScript(token));
+      await win.webContents.executeJavaScript(buildBridgeScript(token));
+    } catch (err) {
+      cleanup();
+      if (!win.isDestroyed()) {
+        try { win.destroy(); } catch {}
+      }
+      throw err;
+    }
 
     return {
       win,
@@ -617,7 +627,9 @@ class OverleafLiveManager {
       },
       close: () => {
         cleanup();
-        if (!win.isDestroyed()) win.close();
+        if (!win.isDestroyed()) {
+          try { win.destroy(); } catch { try { win.close(); } catch {} }
+        }
       }
     };
   }
@@ -641,6 +653,8 @@ class OverleafLiveManager {
         reject: (err) => { clearTimeout(timer); this._connectDeferred = null; reject(err); }
       };
     });
+    // Prevent unhandledRejection if bridge creation fails before connectPromise is awaited.
+    connectPromise.catch(() => {});
 
     try {
       this.bridge = this.bridgeFactory
@@ -678,6 +692,7 @@ class OverleafLiveManager {
     this.rootFile = '';
     this.docs.clear();
     this.docTextCache.clear();
+    this._resyncReplayMeta?.clear?.();
     this.users.clear();
     this.commentAnchors.clear();
     this.lastBuildId = '';
@@ -1608,19 +1623,67 @@ class OverleafLiveManager {
     if (!entity || !this.active) return;
     try {
       const res = await this._requestBridge('joinDoc', { docId });
-      const text = (res.docLines || []).map((line) => decodeOverleafUtf8(line)).join('\n');
+      const serverText = (res.docLines || []).map((line) => decodeOverleafUtf8(line)).join('\n');
       const version = Number(res.version) || 0;
       const client = this.docs.get(docId);
-      if (client) client.reset(text, version);
-      else this.docs.set(docId, new OTClient({ docId, text, version }));
-      this.docTextCache.set(docId, text);
+      const writable = ['owner', 'readAndWrite', 'read-write'].includes(this.access);
+
+      let pendingOp = [];
+      let oldServerText = serverText;
+      let oldLocalText = serverText;
+      if (client) {
+        pendingOp = client.getPendingTextOp();
+        oldServerText = client.serverText;
+        oldLocalText = client.text;
+        client.reset(serverText, version);
+      } else {
+        this.docs.set(docId, new OTClient({ docId, text: serverText, version }));
+      }
+      const activeClient = this.docs.get(docId);
+
+      // Preserve unacknowledged local edits across reconnect / resync unless
+      // the server already contains them or repeated replays failed.
+      let preservedLocalEdits = false;
+      if (pendingOp.length > 0 && writable && serverText !== oldLocalText) {
+        if (!this._resyncReplayMeta) this._resyncReplayMeta = new Map();
+        const now = Date.now();
+        const meta = this._resyncReplayMeta.get(docId);
+        const recentCount = meta && (now - meta.ts) < 10000 ? meta.count : 0;
+        if (recentCount < 2) {
+          try {
+            const serverDelta = diffToOp(oldServerText, serverText);
+            const rebasedOp = transform(pendingOp, serverDelta, 'left');
+            if (rebasedOp.length > 0) {
+              const pkt = activeClient.applyLocal(rebasedOp);
+              if (pkt && this.status === 'connected') {
+                this._sendBridgeCmd('applyOtUpdate', { docId, update: pkt });
+              }
+              this._resyncReplayMeta.set(docId, { count: recentCount + 1, ts: now });
+              preservedLocalEdits = true;
+            }
+          } catch {
+            // Fall back to clean server snapshot if rebase fails unexpectedly
+            activeClient.reset(serverText, version);
+          }
+        }
+      }
+
+      const finalText = activeClient.text;
+      this.docTextCache.set(docId, finalText);
       if (this.mirrorReady) this._mirrorDirtyDocs.add(docId);
       this.emitToRenderer({
         type: 'docResynced',
         docId,
         path: entity.path,
-        text,
-        version
+        text: finalText,
+        version: activeClient.version,
+        preservedLocalEdits
+      });
+      this.emitToRenderer({
+        type: 'docSyncState',
+        docId,
+        pending: activeClient.pending,
+        version: activeClient.version
       });
     } catch (err) {
       this.emitToRenderer({
@@ -2260,8 +2323,11 @@ class OverleafLiveManager {
         const res = client.receiveServerUpdate(payload);
         this.docTextCache.set(docId, client.text);
         if (this.mirrorReady) this._mirrorDirtyDocs.add(docId);
-        if (res.kind === 'ack' && res.nextPacket) {
-          this._sendBridgeCmd('applyOtUpdate', { docId, update: res.nextPacket });
+        if (res.kind === 'ack') {
+          this._resyncReplayMeta?.delete(docId);
+          if (res.nextPacket) {
+            this._sendBridgeCmd('applyOtUpdate', { docId, update: res.nextPacket });
+          }
         } else if (res.kind === 'remote' && res.remoteOp?.length) {
           const entity = this.idToEntity.get(docId);
           this.emitToRenderer({
@@ -2471,10 +2537,12 @@ class OverleafLiveManager {
       const client = this.docs.get(entity.id);
       if (client && ['owner', 'readAndWrite', 'read-write'].includes(this.access)) {
         try {
-          this._sendBridgeCmd('applyOtUpdate', {
-            docId: entity.id,
-            update: { doc: entity.id, op: [{ p: Math.max(0, Number(offset) || 0), c: String(excerpt || ' ').slice(0, 160), t: threadId }], v: client.version }
-          });
+          const pkt = client.applyMetaOp([
+            { p: Math.max(0, Number(offset) || 0), c: String(excerpt || ' ').slice(0, 160), t: threadId }
+          ]);
+          if (pkt) {
+            this._sendBridgeCmd('applyOtUpdate', { docId: entity.id, update: pkt });
+          }
         } catch {}
       }
     }

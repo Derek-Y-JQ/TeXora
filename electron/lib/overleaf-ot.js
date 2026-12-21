@@ -313,23 +313,36 @@ class OTClient {
   constructor({ docId, text = '', version = 0, includeHash = true }) {
     this.docId = docId;
     this.text = String(text);
+    this.serverText = this.text;
     this.version = Number(version) || 0;
     this.lastVersion = undefined;
     this.includeHash = includeHash;
     this.inFlight = null;
     this.buffer = null;
+    this.metaQueue = [];
   }
 
   get state() {
-    if (!this.inFlight) return 'synchronized';
-    return this.buffer ? 'awaitingWithBuffer' : 'awaitingConfirm';
+    if (this.inFlight === null) return 'synchronized';
+    return (this.buffer && this.buffer.length > 0) || this.metaQueue.length > 0
+      ? 'awaitingWithBuffer'
+      : 'awaitingConfirm';
   }
 
   get pending() {
-    return this.inFlight !== null || this.buffer !== null;
+    return this.inFlight !== null || (this.buffer !== null && this.buffer.length > 0) || this.metaQueue.length > 0;
   }
 
-  _buildPacket(op) {
+  /**
+   * Composed text op representing all unacknowledged local text edits
+   * relative to `this.serverText`.
+   */
+  getPendingTextOp() {
+    if (!this.inFlight && !this.buffer) return [];
+    return compose(this.inFlight || [], this.buffer || []);
+  }
+
+  _buildPacket(op, { includeHash = this.includeHash } = {}) {
     const lastV = this.lastVersion;
     this.lastVersion = this.version;
     return {
@@ -337,7 +350,7 @@ class OTClient {
       op,
       v: this.version,
       ...(lastV !== undefined ? { lastV } : {}),
-      ...(this.includeHash ? { hash: sha1Hash(this.text) } : {})
+      ...(includeHash ? { hash: sha1Hash(this.text) } : {})
     };
   }
 
@@ -350,12 +363,28 @@ class OTClient {
     if (op.length === 0) return null;
     this.text = applyOp(this.text, op);
 
-    if (!this.inFlight) {
+    if (this.inFlight === null) {
       this.inFlight = op;
       return this._buildPacket(op);
     }
 
     this.buffer = this.buffer ? compose(this.buffer, op) : op;
+    return null;
+  }
+
+  /**
+   * Queue a non-text OT op (such as a comment range `{ p, c, t }`) through the
+   * same single-in-flight state machine so its ACK cannot be confused with a
+   * pending text op's ACK.
+   */
+  applyMetaOp(rawOp) {
+    if (!Array.isArray(rawOp) || rawOp.length === 0) return null;
+    const cloned = rawOp.map((c) => ({ ...c }));
+    if (this.inFlight === null && (!this.buffer || this.buffer.length === 0)) {
+      this.inFlight = [];
+      return this._buildPacket(cloned, { includeHash: false });
+    }
+    this.metaQueue.push(cloned);
     return null;
   }
 
@@ -372,18 +401,25 @@ class OTClient {
    * Overleaf sends:
    *   - Ack of our own op: `{ v, doc }` (no `op`, or empty `op`)
    *   - Remote collaborator op: `{ v, doc, op: [...], meta: ... }`
+   *     (Note: `op` may contain only non-text components like comment `{ p, c, t }`,
+   *     which is still a server broadcast and MUST NOT be treated as an ACK.)
    *
    * Returns `{ kind: 'ack' | 'remote' | 'noop', remoteOp?: Array, nextPacket?: Object }`
    */
   receiveServerUpdate(update) {
-    const op = normalizeOp(update?.op);
-    if (op.length === 0) {
+    const rawOp = Array.isArray(update?.op) ? update.op : null;
+    const isServerBroadcast = rawOp !== null && rawOp.length > 0;
+
+    if (!isServerBroadcast) {
       // Server ack for our in-flight op
-      if (!this.inFlight) {
+      if (this.inFlight === null) {
         if (typeof update?.v === 'number' && update.v >= this.version) {
           this.version = update.v + 1;
         }
         return { kind: 'noop' };
+      }
+      if (this.inFlight.length > 0) {
+        this.serverText = applyOp(this.serverText, this.inFlight);
       }
       this.version += 1;
       if (this.buffer && this.buffer.length > 0) {
@@ -395,24 +431,43 @@ class OTClient {
           nextPacket: this._buildPacket(nextOp)
         };
       }
+      if (this.metaQueue.length > 0) {
+        const nextMeta = this.metaQueue.shift();
+        this.inFlight = [];
+        this.buffer = null;
+        return {
+          kind: 'ack',
+          nextPacket: this._buildPacket(nextMeta, { includeHash: false })
+        };
+      }
       this.inFlight = null;
       this.buffer = null;
       return { kind: 'ack', nextPacket: null };
     }
 
-    // Remote collaborator op
+    // Remote collaborator op (or non-text metadata/comment broadcast)
+    const op = normalizeOp(rawOp);
     this.version += 1;
+    if (op.length === 0) {
+      // Non-text server op (e.g. comment range): advance version, leave inFlight/buffer untouched.
+      return { kind: 'noop', nonTextOp: true };
+    }
+
+    this.serverText = applyOp(this.serverText, op);
     let remoteForLocal = op;
 
-    if (this.inFlight) {
-      const [remoteAfterInFlight, newInFlight] = transformX(remoteForLocal, this.inFlight);
-      remoteForLocal = remoteAfterInFlight;
+    // Match ShareJS / Overleaf convention:
+    //   Server transforms submitted client op against applied server ops with side='left';
+    //   Client transforms [inflight, server] via transformX(client, server).
+    if (this.inFlight !== null) {
+      const [newInFlight, remoteAfterInFlight] = transformX(this.inFlight, remoteForLocal);
       this.inFlight = newInFlight;
+      remoteForLocal = remoteAfterInFlight;
     }
-    if (this.buffer) {
-      const [remoteAfterBuffer, newBuffer] = transformX(remoteForLocal, this.buffer);
-      remoteForLocal = remoteAfterBuffer;
+    if (this.buffer !== null) {
+      const [newBuffer, remoteAfterBuffer] = transformX(this.buffer, remoteForLocal);
       this.buffer = newBuffer;
+      remoteForLocal = remoteAfterBuffer;
     }
 
     this.text = applyOp(this.text, remoteForLocal);
@@ -424,10 +479,12 @@ class OTClient {
    */
   reset(text, version) {
     this.text = String(text ?? '');
+    this.serverText = this.text;
     this.version = Number(version) || 0;
     this.lastVersion = undefined;
     this.inFlight = null;
     this.buffer = null;
+    this.metaQueue = [];
   }
 }
 

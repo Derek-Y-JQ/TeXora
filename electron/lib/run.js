@@ -81,7 +81,7 @@ async function openOutFile(preferredPath, opts = {}) {
  * @returns {Promise<{code:number|null, signal:string|null, output:string, file:string, timedOut:boolean}>}
  */
 async function run(exe, args, options = {}) {
-  const { cwd, env, timeout = 0, onChunk, onSpawn, input } = options;
+  const { cwd, env, timeout = 0, onChunk, onSpawn, input, stdoutOnly = false } = options;
   const requestedFile = options.outFile || tmpFile('cmd');
   let fd;
   let outFile = requestedFile;
@@ -105,7 +105,7 @@ async function run(exe, args, options = {}) {
         windowsVerbatimArguments:command.windowsVerbatimArguments,
         cwd: cwd || undefined,
         env: { ...process.env, ...(env || {}) },
-        stdio: [input ? 'ignore' : 'ignore', fd, fd],
+        stdio: [input ? 'ignore' : 'ignore', fd, stdoutOnly ? 'ignore' : fd],
         windowsHide: true,
         detached: process.platform !== 'win32'
       });
@@ -176,7 +176,10 @@ function killTree(pid) {
       process.kill(-pid, 'SIGKILL');
       return;
     }
-    spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    killer.on('error', () => {
+      try { process.kill(pid); } catch {}
+    });
   } catch {
     try { process.kill(pid); } catch {}
   }

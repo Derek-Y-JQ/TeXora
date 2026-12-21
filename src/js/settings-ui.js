@@ -1023,6 +1023,7 @@ export function createSettingsUI() {
 
   function open(section) {
     if (section) currentSection = section;
+    ctx.dialogs?.close?.();
     if (!wrap?.root?.isConnected) returnFocus = document.activeElement;
     const layer = $('#modalLayer');
     layer.innerHTML = `
@@ -1061,6 +1062,7 @@ export function createSettingsUI() {
   function escHandler(e) {
     const root = wrap?.root;
     if (!root?.isConnected) return;
+    if (document.querySelector('#modalLayer .modal-sublayer')) return;
     if (e.key === 'Escape') { e.preventDefault(); closeSettings(); }
     if (e.key === 'Tab') {
       const items = [...root.querySelectorAll('button,input,textarea,select,a[href],[tabindex]')].filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length);
@@ -1072,6 +1074,7 @@ export function createSettingsUI() {
   }
 
   function closeSettings() {
+    ctx.dialogs?.close?.();
     const layer = $('#modalLayer');
     if (!layer) return;
     layer.innerHTML = '';

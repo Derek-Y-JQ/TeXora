@@ -363,7 +363,7 @@ export class Sidebar {
             : await ctx.api.fs.moveInto(src, path);
           if (res.ok) {
             toast({ type: 'success', title: '已移动文件', body: baseName(src) });
-            if (ctx.state.activePath === src && res.path) ctx.app.openDocument(res.path);
+            if (res.path) ctx.app.remapOpenDocPaths?.(src, res.path);
             this.expanded.add(path);
             this.refreshFiles();
             ctx.emit('project:refresh');
@@ -490,14 +490,18 @@ export class Sidebar {
       ? await ctx.api.overleaf.liveRename(path, name)
       : await ctx.api.fs.rename(path, name);
     if (res.ok) {
-      if (ctx.state.activePath === path && res.path) {
-        const doc = ctx.state.docs.get(path);
-        if (doc) {
-          ctx.state.docs.delete(path);
-          doc.path = res.path;
-          doc.name = baseName(res.path);
-          ctx.state.docs.set(res.path, doc);
-          ctx.state.activePath = res.path;
+      if (res.path) {
+        if (ctx.app.remapOpenDocPaths) {
+          ctx.app.remapOpenDocPaths(path, res.path);
+        } else if (ctx.state.activePath === path) {
+          const doc = ctx.state.docs.get(path);
+          if (doc) {
+            ctx.state.docs.delete(path);
+            doc.path = res.path;
+            doc.name = baseName(res.path);
+            ctx.state.docs.set(res.path, doc);
+            ctx.state.activePath = res.path;
+          }
         }
       }
       await this.refreshFiles();

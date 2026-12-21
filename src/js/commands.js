@@ -55,6 +55,8 @@ export function createCommands() {
   register({ id: 'build.stop', title: '停止编译', group: '编译', icon: 'stop', run: () => ctx.app.stopBuild() });
   register({ id: 'build.clean', title: '清理过程文件', group: '编译', icon: 'broom', run: (all) => ctx.app.cleanBuild(all) });
   register({ id: 'build.toggleProblems', title: '切换问题面板', group: '编译', icon: 'alert', keys: 'Ctrl+Shift+M', run: () => ctx.app.toggleProblems() });
+  register({ id: 'build.nextProblem', title: '跳到下一个编译错误', group: '编译', icon: 'arrow-down', keys: 'F8', run: () => ctx.app.stepProblem(1) });
+  register({ id: 'build.prevProblem', title: '跳到上一个编译错误', group: '编译', icon: 'arrow-up', keys: 'Shift+F8', run: () => ctx.app.stepProblem(-1) });
   register({
     id: 'build.engine',
     title: '切换编译引擎',
@@ -170,6 +172,8 @@ export function createCommands() {
     ['ctrl+alt+1', 'view.toggleSidebar'],
     ['ctrl+alt+2', 'view.togglePreview'],
     ['ctrl+shift+m', 'build.toggleProblems'],
+    ['f8', 'build.nextProblem'],
+    ['shift+f8', 'build.prevProblem'],
     ['ctrl+shift+a', 'ai.assistant'],
     ['ctrl+shift+c', 'insert.cite'],
     ['ctrl+shift+f', 'view.sidebar:search'],
@@ -198,6 +202,15 @@ export function createCommands() {
     const target = event.target;
     const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
     const combo = eventToCombo(event);
+    const modalOpen = Boolean(document.querySelector('#modalLayer.open'));
+    if (modalOpen) {
+      // Do not trigger background document/view shortcuts while a modal dialog is open.
+      if (combo === 'ctrl+s') {
+        event.preventDefault();
+        run('doc.save');
+      }
+      return;
+    }
     if (combo === 'ctrl+k' || combo === 'ctrl+shift+p') {
       if (!inInput || target.closest('.monaco-editor')) {
         event.preventDefault();
@@ -233,7 +246,8 @@ export function createCommands() {
       if (combo === 'ctrl+k') continue;
       const [cmdId, arg] = id.split(':');
       if (cmdId === 'palette.open' || cmdId === 'palette.close') continue;
-      // Monaco handles its own editor-level shortcuts; skip when typing in inputs
+      // Skip non-editor shortcuts when typing in plain inputs (outside Monaco)
+      if (inInput && !target.closest('.monaco-editor') && !['doc.save', 'build.run'].includes(cmdId)) continue;
       event.preventDefault();
       run(cmdId, arg);
       return;

@@ -9,6 +9,7 @@ const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { isBinaryBuffer, detectAndDecode, detectEol, encodeText, readTextFile, normalizeEncoding } = require('./encoding');
 const { parseMagicComments, resolveMagicRoot, resolveMagicRootChain } = require('./magic-comments');
+const { replaceFile } = require('./atomic-file');
 
 const IGNORED_DIRS = new Set([
   'node_modules', '.git', '.svn', '.hg', 'dist', 'release', '.latex_cache', '.build',
@@ -377,14 +378,19 @@ class ProjectService extends EventEmitter {
   startWatch() {
     this.stopWatch();
     if (!this.root) return;
+    this._pendingFiles = new Set();
     try {
       this.watcher = fs.watch(this.root, { recursive: true, persistent: false }, (_ev, filename) => {
         if (!filename) return;
         const name = String(filename);
-        if (/(^|[\\/])(\.git|node_modules|\.latex_cache|\.build|dist|release)([\\/]|$)/.test(name)) return;
+        if (/(^|[\\/])(\.git|node_modules|\.latex_cache|\.build|dist|release)([\\/]|$)|\.texora-tmp-/.test(name)) return;
+        this._pendingFiles.add(path.join(this.root, name));
         clearTimeout(this._pending);
         this._pending = setTimeout(() => {
-          this.emit('changed', { file: path.join(this.root, name) });
+          const files = Array.from(this._pendingFiles || []);
+          this._pendingFiles?.clear();
+          if (!files.length) return;
+          this.emit('changed', { file: files[files.length - 1], files });
         }, 260);
       });
     } catch (err) {
@@ -395,6 +401,7 @@ class ProjectService extends EventEmitter {
   stopWatch() {
     clearTimeout(this._pending);
     this._pending = null;
+    this._pendingFiles?.clear();
     if (this.watcher) {
       try {
         this.watcher.close();
@@ -499,8 +506,18 @@ class ProjectService extends EventEmitter {
     const encoded = encodeText(content, encoding, { bom });
     const storedBom = supportsBom(encoded.encoding) ? bom : false;
     const eol = content.includes('\n') ? detectEol(content) : (prev?.eol || 'LF');
-    await fsp.mkdir(path.dirname(full), { recursive: true });
-    await fsp.writeFile(full, encoded.buffer);
+    const parentDir = path.dirname(full);
+    await fsp.mkdir(parentDir, { recursive: true });
+    let existingMode;
+    try { existingMode = (await fsp.stat(full)).mode; } catch {}
+    const tmp = path.join(parentDir, `.${path.basename(full)}.texora-tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    try {
+      await fsp.writeFile(tmp, encoded.buffer, existingMode ? { mode: existingMode } : undefined);
+      await replaceFile(tmp, full);
+    } catch (err) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
     this.fileEncodings.set(key, {
       encoding: encoded.encoding,
       bom: storedBom,
@@ -514,13 +531,14 @@ class ProjectService extends EventEmitter {
   async createFile(targetDir, name, content = '') {
     const dir = path.isAbsolute(targetDir) ? targetDir : this.safePath(targetDir);
     let full = childPath(dir, name);
+    const fullDir = path.dirname(full);
+    const ext = path.extname(full);
+    const base = path.basename(full, ext);
     let i = 1;
     while (fs.existsSync(full)) {
-      const ext = path.extname(name);
-      const base = path.basename(name, ext);
-      full = path.join(dir, `${base}-${i++}${ext}`);
+      full = path.join(fullDir, `${base}-${i++}${ext}`);
     }
-    await fsp.mkdir(path.dirname(full), { recursive: true });
+    await fsp.mkdir(fullDir, { recursive: true });
     await fsp.writeFile(full, content, 'utf8');
     return full;
   }
@@ -546,6 +564,13 @@ class ProjectService extends EventEmitter {
     const dir = path.isAbsolute(targetDir) ? targetDir : this.safePath(targetDir);
     const dst = path.join(dir, path.basename(src));
     if (path.resolve(dst) === path.resolve(src)) return src;
+    const relToSrc = path.relative(path.resolve(src), path.resolve(dir));
+    if (relToSrc === '' || (!relToSrc.startsWith('..' + path.sep) && relToSrc !== '..' && !path.isAbsolute(relToSrc))) {
+      throw new Error('不能将文件夹移动到自身或其子目录中');
+    }
+    if (fs.existsSync(dst)) {
+      throw new Error(`目标目录已存在同名项：${path.basename(src)}`);
+    }
     await fsp.rename(src, dst);
     this._transferEncodingKey(src, dst);
     return dst;
@@ -565,10 +590,12 @@ class ProjectService extends EventEmitter {
     await fsp.mkdir(full, { recursive: true });
     const data = Buffer.from(base64.replace(/^data:[^;]+;base64,/, ''), 'base64');
     let target = childPath(full, filename);
+    const targetDir = path.dirname(target);
+    const ext = path.extname(target);
+    const base = path.basename(target, ext);
     let i = 1;
-    const ext = path.extname(filename);
-    const base = path.basename(filename, ext);
-    while (fs.existsSync(target)) target = path.join(full, `${base}-${i++}${ext}`);
+    while (fs.existsSync(target)) target = path.join(targetDir, `${base}-${i++}${ext}`);
+    await fsp.mkdir(targetDir, { recursive: true });
     await fsp.writeFile(target, data);
     return { path: target, size: data.length };
   }

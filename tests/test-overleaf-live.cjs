@@ -666,7 +666,111 @@ const {
     fs.rmSync(mirrorBase, { recursive: true, force: true });
   }
 
-  console.log('PASS Overleaf Live: Phase 1-6 (OT, tree, cloud/local-mirror compile, SyncTeX, presence/cursorData, CRUD, settings, history timeline/diff, global search).');
+  // 8. Regression: bridge creation failure must not trigger unhandledRejection and must allow retry
+  {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let attempt = 0;
+      const manager = new OverleafLiveManager({
+        emitToRenderer: () => {},
+        bridgeFactory: async ({ onEvent }) => {
+          attempt++;
+          if (attempt === 1) throw new Error('ERR_INTERNET_DISCONNECTED');
+          setTimeout(() => {
+            onEvent('connected', {
+              project: makeProject(),
+              permissionsLevel: 'owner',
+              protocolVersion: 2,
+              csrf: 'csrf-retry',
+              userId: 'u1'
+            });
+          }, 5);
+          return { sendCmd: () => {}, close: () => {} };
+        }
+      });
+      await assert.rejects(manager.connect(projectId), /ERR_INTERNET_DISCONNECTED/);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(unhandled.length, 0, 'connect failure must not emit unhandledRejection');
+      const ok = await manager.connect(projectId);
+      assert.equal(ok.active, true);
+      await manager.disconnect();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  // 9. Regression: resyncDoc preserves & rebases unacknowledged local edits onto server snapshot
+  {
+    const rendererEvents = [];
+    const sentCmds = [];
+    let serverLines = ['Hello world'];
+    let serverVersion = 10;
+
+    const manager = new OverleafLiveManager({
+      emitToRenderer: (ev) => rendererEvents.push(ev),
+      bridgeFactory: async ({ onEvent }) => {
+        setTimeout(() => {
+          onEvent('connected', {
+            project: makeProject(),
+            permissionsLevel: 'readAndWrite',
+            protocolVersion: 2,
+            csrf: 'csrf-resync',
+            userId: 'u1'
+          });
+        }, 5);
+        return {
+          sendCmd: (msg) => {
+            sentCmds.push(msg);
+            if (msg.type === 'joinDoc') {
+              const { docId, requestId } = msg.payload;
+              setTimeout(() => {
+                onEvent('joinDocResponse', {
+                  requestId,
+                  docId,
+                  docLines: serverLines,
+                  version: serverVersion
+                });
+              }, 2);
+            }
+          },
+          close: () => {}
+        };
+      }
+    });
+
+    await manager.connect(projectId);
+    await manager.joinDoc(mainDocId);
+
+    // Local user types unacknowledged text while offline / before ACK
+    manager.applyLocalChanges(mainDocId, [{ rangeOffset: 11, rangeLength: 0, text: ' [local]' }], 'Hello world [local]');
+    assert.equal(manager.docs.get(mainDocId).pending, true);
+
+    // Meanwhile on server, a collaborator prepended "% remote\n"
+    serverLines = ['% remote', 'Hello world'];
+    serverVersion = 11;
+
+    // Resync triggers (e.g. after reconnect)
+    await manager.resyncDoc(mainDocId);
+    const client = manager.docs.get(mainDocId);
+    assert.equal(client.text, '% remote\nHello world [local]', 'unacknowledged local edit must be rebased and preserved');
+    assert.equal(client.pending, true, 'rebased local edit must be queued/in-flight for server');
+
+    const resyncEv = rendererEvents.find((e) => e.type === 'docResynced');
+    assert.ok(resyncEv);
+    assert.equal(resyncEv.text, '% remote\nHello world [local]');
+    assert.equal(resyncEv.preservedLocalEdits, true);
+
+    const replayPkts = sentCmds.filter((c) => c.type === 'applyOtUpdate');
+    assert.equal(replayPkts.length, 2, 'rebased local op must be re-sent to bridge');
+    assert.equal(replayPkts[1].payload.update.v, 11);
+    assert.deepEqual(replayPkts[1].payload.update.op, [{ p: 20, i: ' [local]' }]);
+
+    await manager.disconnect();
+  }
+
+  console.log('PASS Overleaf Live: Phase 1-6 + connect/resync regression tests.');
 })().catch((e) => {
   console.error(e);
   process.exitCode = 1;

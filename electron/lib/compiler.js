@@ -1069,6 +1069,47 @@ class Compiler {
       return { ok: false, queued: true };
     }
     if (!this.root) return { ok: false, error: '尚未打开项目' };
+
+    // Acquire lock and cancellation token synchronously before any await so
+    // concurrent build() calls cannot race past the running check.
+    this.running = true;
+    const token = { cancelled: false };
+    this._buildToken = token;
+
+    let currentOptions = options;
+    let sentRunningStatus = false;
+    let lastSend = null;
+    try {
+      while (true) {
+        const outcome = await this._buildOnce(currentOptions, token, (fn) => {
+          sentRunningStatus = true;
+          lastSend = fn;
+        });
+        if (outcome && outcome._retryOptions) {
+          if (token.cancelled) return { ok: false, cancelled: true };
+          currentOptions = outcome._retryOptions;
+          continue;
+        }
+        return outcome;
+      }
+    } finally {
+      this.running = false;
+      if (sentRunningStatus && lastSend) {
+        lastSend('build:status', { state: 'idle' });
+      }
+      if (this._queue.length) {
+        const next = this._queue.shift();
+        setTimeout(() => {
+          this.build(next).catch((err) => {
+            console.warn('[compiler] queued build failed:', err?.message || err);
+          });
+        }, 40);
+      }
+    }
+  }
+
+  async _buildOnce(options = {}, token = { cancelled: false }, onRunning = null) {
+    if (!this.root) return { ok: false, error: '尚未打开项目' };
     const rootFile = this.resolveRootFile(options.file, {
       forceFile: options.forceFile,
       ignoreMagic: options.ignoreMagic,
@@ -1083,6 +1124,7 @@ class Compiler {
     const sourceRead = await this._readSourceFile(rootFile);
     const sourceText = sourceRead.text || '';
     const sourceEncoding = sourceRead.encoding || 'utf-8';
+    if (token.cancelled || this.root !== projectRoot || this.project.revision !== revision) return { ok: false, cancelled: true };
 
     // Magic comments (honoring options.ignoreMagic)
     let rootMagic = { root: '', program: '', bibProgram: '', encoding: '', spellcheck: '', raw: {} };
@@ -1170,15 +1212,13 @@ class Compiler {
     if (useProjectRc) {
       const content = crypto.createHash('sha256').update(await fsp.readFile(projectRc)).digest('hex');
       const projectBuild = JSON.stringify([projectRoot, revision, projectRc, content]);
-      if (this.root !== projectRoot || this.project.revision !== revision) return { ok: false, cancelled: true };
+      if (token.cancelled || this.root !== projectRoot || this.project.revision !== revision) return { ok: false, cancelled: true };
       if (background && this._approvedProjectBuild !== projectBuild) return { ok: false, needsProjectBuild: true };
       if (!background) this._approvedProjectBuild = projectBuild;
     }
 
     this._artifactGeneration = (this._artifactGeneration || 0) + 1;
     const send = (event, payload) => { if (this.root === projectRoot && this.project.revision === revision) this.send(event, { ...payload, projectRoot, revision }); };
-    const token = { cancelled: false };
-    this._buildToken = token;
     const checkCancelled = () => {
       if (token.cancelled || this.root !== projectRoot || this.project.revision !== revision) throw Object.assign(new Error('编译已停止'), { code: 'TEXORA_CANCELLED' });
     };
@@ -1221,11 +1261,11 @@ class Compiler {
     const prePdfCache = path.resolve(cache);
     const prePdfStat = statStamp(pdfPath);
     const started = Date.now();
-    if (token.cancelled) return { ok: false, cancelled: true };
-    this.running = true;
+    if (token.cancelled || this.root !== projectRoot || this.project.revision !== revision) return { ok: false, cancelled: true };
     this.startedAt = started;
 
     const statusEngine = actualRecipe === 'latexmk' ? 'latexmk' : effectiveEngine;
+    if (onRunning) onRunning(send);
     send('build:status', { state: 'running', engine: statusEngine, rootFile, jobname, pass: 0 });
     send('build:log', { chunk: `\n€ TeXora 编译开始 · ${statusEngine} · ${path.basename(rootFile)}\n`, reset: true });
     if (magicProgram || magicBib) {
@@ -2194,15 +2234,15 @@ class Compiler {
         send('build:log', { chunk: `\n— 自动安装缺失宏包/文件 ${missing.missingFile} —\n` });
         autoInstalled = await this.tex.installPackage(missing.missingFile);
         if (autoInstalled?.ok) {
-          this.running = false;
           const nextTried = [...triedFiles, missing.missingFile];
-          const retry = await this.build({
-            ...options,
-            retried: true,
-            _autoInstallAttempts: attempts + 1,
-            _autoInstalledFiles: nextTried
-          });
-          return retry;
+          return {
+            _retryOptions: {
+              ...options,
+              retried: true,
+              _autoInstallAttempts: attempts + 1,
+              _autoInstalledFiles: nextTried
+            }
+          };
         }
       }
 
@@ -2284,13 +2324,6 @@ class Compiler {
       this.lastResult = result;
       send('build:done', result);
       return result;
-    } finally {
-      this.running = false;
-      send('build:status', { state: 'idle' });
-      if (this._queue.length) {
-        const next = this._queue.shift();
-        setTimeout(() => this.build(next), 40);
-      }
     }
   }
 

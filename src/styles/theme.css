@@ -325,6 +325,7 @@ textarea.input { height: auto; padding: 8px 10px; line-height: 1.6; resize: vert
 /* ------------------------------------------------------------------ modals */
 .modal-layer { position: fixed; inset: 0; z-index: 100; display: none; }
 .modal-layer.open { display: block; }
+.modal-sublayer { position: fixed; inset: 0; z-index: 110; }
 .modal-backdrop { position: absolute; inset: 0; background: rgba(4, 6, 12, 0.5); backdrop-filter: blur(3px); animation: fade-in 160ms ease-out; }
 @keyframes fade-in { from { opacity: 0; } }
 .modal {

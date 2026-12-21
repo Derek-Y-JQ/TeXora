@@ -7,9 +7,23 @@ const fsp = fs.promises;
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { readTextFile, writeTextFile } = require('./encoding');
+const { replaceFileSync } = require('./atomic-file');
 
 function hash(str) {
   return crypto.createHash('sha1').update(str).digest('hex').slice(0, 16);
+}
+
+function writeFileAtomicSync(file, content, encoding = 'utf8') {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmp, content, encoding);
+    replaceFileSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw err;
+  }
 }
 
 class History {
@@ -41,8 +55,7 @@ class History {
 
   _save() {
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
-      fs.writeFileSync(this.indexFile, JSON.stringify(this.items, null, 1));
+      writeFileAtomicSync(this.indexFile, JSON.stringify(this.items, null, 1), 'utf8');
     } catch (err) {
       console.warn('[history] save failed', err.message);
     }
@@ -78,8 +91,7 @@ class History {
     }
     const id = `${Date.now()}-${hash(rel + content)}`;
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
-      fs.writeFileSync(path.join(this.dir, id), content, 'utf8');
+      writeFileAtomicSync(path.join(this.dir, id), content, 'utf8');
       this.items.unshift({
         id,
         file: rel,

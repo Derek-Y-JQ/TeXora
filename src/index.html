@@ -292,6 +292,7 @@
           </div>
           <div class="editor-shell" id="editorShell">
             <div class="breadcrumbs" id="breadcrumbs"></div>
+            <div class="external-conflict-bar hidden" id="externalConflictBar" role="alert"></div>
             <div class="editor-host" id="editorHost"></div>
             <div class="editor-empty" id="editorEmpty">
               <div class="empty-card">
@@ -397,7 +398,10 @@
       <div class="find-line">
         <input class="input input-sm" id="findInput" placeholder="在本文件中查找…" spellcheck="false" />
         <span class="find-count" id="findCount">0/0</span>
-        <button class="find-btn" id="findCase" title="区分大小写">Aa</button>
+        <button class="find-btn" id="findCase" title="区分大小写" aria-pressed="false">Aa</button>
+        <button class="find-btn" id="findWord" title="全词匹配" aria-pressed="false">ab</button>
+        <button class="find-btn" id="findRegex" title="使用正则表达式" aria-pressed="false">.*</button>
+        <button class="find-btn" id="findInSelection" title="在选区内查找" aria-pressed="false">选区</button>
         <button class="find-btn" id="findPrev" title="上一个 (Shift+Enter)" aria-label="上一个"><svg aria-hidden="true" class="ico"><use href="#i-arrow-up" /></svg></button>
         <button class="find-btn" id="findNext" title="下一个 (Enter)" aria-label="下一个"><svg aria-hidden="true" class="ico"><use href="#i-arrow-down" /></svg></button>
         <button class="find-btn" id="findToggleReplace" title="切换替换" aria-label="切换替换"><svg aria-hidden="true" class="ico"><use href="#i-replace" /></svg></button>

@@ -39,7 +39,11 @@ class GitService {
   async exec(args, opts = {}) {
     if (!this.available) return { ok: false, error: '未检测到 Git（安装 Git 后重启应用）' };
     if (!this.project.root) return { ok: false, error: '尚未打开项目' };
-    const res = await run(this.exe, args, { cwd: this.project.root, timeout: opts.timeout || 60000 });
+    const res = await run(this.exe, args, {
+      cwd: this.project.root,
+      timeout: opts.timeout || 60000,
+      stdoutOnly: Boolean(opts.stdoutOnly)
+    });
     return { ok: res.code === 0, code: res.code, output: res.output, error: res.code === 0 ? '' : res.output.slice(-2000) };
   }
 
@@ -48,16 +52,29 @@ class GitService {
     const repo = await this.exec(['rev-parse', '--is-inside-work-tree']);
     if (!repo.ok) return { ok: true, available: true, repo: false, branch: '', files: [] };
     const [status, branch] = await Promise.all([
-      this.exec(['status', '--porcelain=v1', '-uall']),
-      this.exec(['rev-parse', '--abbrev-ref', 'HEAD'])
+      this.exec(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'], { stdoutOnly: true }),
+      this.exec(['rev-parse', '--abbrev-ref', 'HEAD'], { stdoutOnly: true })
     ]);
     const files = [];
-    for (const line of (status.output || '').split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const x = line[0];
-      const y = line[1];
-      const file = line.slice(3).trim();
-      files.push({ x, y, file, staged: x !== ' ' && x !== '?', untracked: x === '?' });
+    const tokens = (status.output || '').split('\0');
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const x = entry[0];
+      const y = entry[1];
+      const file = entry.slice(3);
+      let origFile = '';
+      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+        origFile = tokens[++i] || '';
+      }
+      files.push({
+        x,
+        y,
+        file,
+        ...(origFile ? { origFile } : {}),
+        staged: x !== ' ' && x !== '?',
+        untracked: x === '?'
+      });
     }
     const st = branch.ok ? branch.output.trim() : '';
     return {
@@ -71,7 +88,7 @@ class GitService {
   }
 
   async log(limit = 30) {
-    const res = await this.exec(['log', `-${limit}`, '--pretty=format:%h%x1f%an%x1f%ar%x1f%s%x1f%ad', '--date=short']);
+    const res = await this.exec(['log', `-${limit}`, '--pretty=format:%h%x1f%an%x1f%ar%x1f%s%x1f%ad', '--date=short'], { stdoutOnly: true });
     if (!res.ok) return { ok: false, error: res.error, commits: [] };
     const commits = (res.output || '').split(/\r?\n/).filter(Boolean).map((line) => {
       const [hash, author, when, subject, date] = line.split('\x1f');
@@ -81,10 +98,10 @@ class GitService {
   }
 
   async diff(file, staged = false) {
-    const args = ['diff', '--no-color'];
+    const args = ['-c', 'core.quotepath=false', 'diff', '--no-color'];
     if (staged) args.push('--cached');
     if (file) args.push('--', file);
-    const res = await this.exec(args);
+    const res = await this.exec(args, { stdoutOnly: true });
     return { ok: res.ok, diff: res.output || '', error: res.error };
   }
 
@@ -107,12 +124,14 @@ class GitService {
   }
 
   async branches() {
-    const res = await this.exec(['branch', '--format=%(refname:short)']);
+    const res = await this.exec(['branch', '--format=%(refname:short)'], { stdoutOnly: true });
     return { ok: res.ok, branches: (res.output || '').split(/\r?\n/).filter(Boolean) };
   }
 
   async checkout(branch) {
-    return this.exec(['checkout', branch], { timeout: 120000 });
+    const name = String(branch || '').trim();
+    if (!name || name.startsWith('-')) return { ok: false, error: '无效的分支名称' };
+    return this.exec(['checkout', name], { timeout: 120000 });
   }
 
   async init() {

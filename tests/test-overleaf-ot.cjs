@@ -117,8 +117,9 @@ assert.equal(
     let op = packet.op;
     for (const h of history) {
       if (h.v >= packet.v) {
-        // Server ops win ties (left), incoming op is right
-        op = transform(op, h.op, 'right');
+        // Overleaf ShareJS server transforms incoming client op with side='left'
+        // (matching services/document-updater/app/js/sharejs/server/model.js)
+        op = transform(op, h.op, 'left');
       }
     }
     const v = serverVersion;
@@ -178,6 +179,95 @@ assert.equal(
   assert.equal(clientB.version, serverVersion);
   assert.equal(clientA.text, serverDoc);
   assert.equal(clientB.text, serverDoc);
+  assert.equal(clientA.serverText, serverDoc);
+  assert.equal(clientB.serverText, serverDoc);
 }
 
-console.log('PASS Overleaf OT: apply, compose, diff, Monaco multi-cursor, 400x TP1 fuzz, and 2-client concurrent server simulation.');
+// 5. Deterministic same-offset concurrent insert convergence with Overleaf server (side='left')
+{
+  let serverDoc = 'Hi ';
+  let serverV = 0;
+  const clientA = new OTClient({ docId: 'doc1', text: serverDoc, version: serverV });
+  const clientB = new OTClient({ docId: 'doc1', text: serverDoc, version: serverV });
+
+  // Both insert at offset 3 concurrently
+  const pktA = clientA.applyLocal([{ p: 3, i: 'Alice' }]);
+  const pktB = clientB.applyLocal([{ p: 3, i: 'Bob' }]);
+
+  // Server receives B first
+  serverDoc = applyOp(serverDoc, pktB.op);
+  serverV += 1;
+  // Server receives A second and transforms A against B with side='left'
+  const aOnServer = transform(pktA.op, pktB.op, 'left');
+  serverDoc = applyOp(serverDoc, aOnServer);
+  serverV += 1;
+  assert.equal(serverDoc, 'Hi AliceBob');
+
+  // Client A receives B's broadcast, then its own ACK
+  const rA1 = clientA.receiveServerUpdate({ doc: 'doc1', v: 0, op: pktB.op });
+  assert.equal(rA1.kind, 'remote');
+  assert.equal(clientA.text, 'Hi AliceBob');
+  const rA2 = clientA.receiveServerUpdate({ doc: 'doc1', v: 1 });
+  assert.equal(rA2.kind, 'ack');
+
+  // Client B receives its own ACK, then A's transformed broadcast
+  const rB1 = clientB.receiveServerUpdate({ doc: 'doc1', v: 0 });
+  assert.equal(rB1.kind, 'ack');
+  const rB2 = clientB.receiveServerUpdate({ doc: 'doc1', v: 1, op: aOnServer });
+  assert.equal(rB2.kind, 'remote');
+
+  assert.equal(clientA.text, serverDoc);
+  assert.equal(clientB.text, serverDoc);
+  assert.equal(clientA.serverText, serverDoc);
+  assert.equal(clientB.serverText, serverDoc);
+}
+
+// 6. Remote non-text op (comment range {p,c,t}) must NOT be mistaken for local ACK
+{
+  const client = new OTClient({ docId: 'doc1', text: 'Hello', version: 5 });
+  const pkt1 = client.applyLocal([{ p: 5, i: ' world' }]);
+  assert.ok(pkt1);
+  assert.equal(client.applyLocal([{ p: 11, i: '!' }]), null); // buffered
+  assert.equal(client.state, 'awaitingWithBuffer');
+
+  // Collaborator adds a comment while our op is in-flight
+  const commentRes = client.receiveServerUpdate({
+    doc: 'doc1',
+    v: 5,
+    op: [{ p: 0, c: 'Hello', t: 'thread-abc' }]
+  });
+  assert.equal(commentRes.kind, 'noop');
+  assert.equal(commentRes.nonTextOp, true);
+  assert.equal(client.version, 6);
+  // inFlight and buffer must remain intact!
+  assert.equal(client.state, 'awaitingWithBuffer');
+  assert.deepEqual(client.inFlight, [{ p: 5, i: ' world' }]);
+  assert.deepEqual(client.buffer, [{ p: 11, i: '!' }]);
+
+  // Now our real ACK arrives -> flushes buffer at v=7
+  const ack1 = client.receiveServerUpdate({ doc: 'doc1', v: 6 });
+  assert.equal(ack1.kind, 'ack');
+  assert.equal(ack1.nextPacket.v, 7);
+  assert.deepEqual(ack1.nextPacket.op, [{ p: 11, i: '!' }]);
+
+  // Queue a local comment metaOp while buffer's op is in-flight
+  const metaQueued = client.applyMetaOp([{ p: 0, c: 'Hello', t: 'thread-xyz' }]);
+  assert.equal(metaQueued, null);
+  assert.equal(client.state, 'awaitingWithBuffer');
+
+  // ACK of text op #2 flushes queued metaOp
+  const ack2 = client.receiveServerUpdate({ doc: 'doc1', v: 7 });
+  assert.equal(ack2.kind, 'ack');
+  assert.equal(ack2.nextPacket.v, 8);
+  assert.deepEqual(ack2.nextPacket.op, [{ p: 0, c: 'Hello', t: 'thread-xyz' }]);
+
+  // ACK of metaOp returns client to synchronized
+  const ack3 = client.receiveServerUpdate({ doc: 'doc1', v: 8 });
+  assert.equal(ack3.kind, 'ack');
+  assert.equal(ack3.nextPacket, null);
+  assert.equal(client.state, 'synchronized');
+  assert.equal(client.text, 'Hello world!');
+  assert.equal(client.serverText, 'Hello world!');
+}
+
+console.log('PASS Overleaf OT: apply, compose, diff, Monaco multi-cursor, 400x TP1 fuzz, 2-client concurrent simulation, tie-breaking, and non-text comment ops.');

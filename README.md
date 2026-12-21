@@ -21,6 +21,14 @@ TeXora 是面向 Windows 和 macOS 的本地 LaTeX 编辑器，把源码、PDF�
 
 ![TeXora 2.3 日间 Endfield 工作台](docs/screenshots/220-workspace.png)
 
+## 2.3.7 更新说明
+
+- **查找与导航增强**：修复正则查找（`/pattern/`）定位与替换异常；查找栏新增「全词」「正则」「选区」开关，并避免 `Ctrl+Shift+F/H` 与全局搜索冲突；新增 `F8` / `Shift+F8` 快速跳转下一个 / 上一个编译错误。
+- **Overleaf 实时协作稳定性**：修复连接失败时残留隐藏窗口与 IPC 句柄导致无法重连的问题；修复批注等非文本操作被误判为 ACK、同位置并发插入与服务端平局约定不一致的问题；网络抖动重同步时保留并重放未确认的本地编辑。
+- **编译与进程清理**：修复自动编译与手动编译并发触发时的缓存目录竞态及缺包自动重试重复出队问题；退出应用时自动终止仍在运行的 TeX / Biber 子进程。
+- **文件安全与外部修改**：源码与历史快照改为原子写入；批量处理外部文件变化，标签页存在未保存修改时显示「重新加载 / 保留我的 / 对比」冲突提示条；修复重命名或移动非当前标签页/文件夹后保存写回旧路径的问题；拖放移动阻止静默覆盖同名文件；修复 Git 面板对中文文件名与重命名条目的解析。
+- **设置弹窗交互**：修复在设置窗口中点击「恢复默认 / 字体选择 / 查看 Skill」等二级弹窗时关闭设置窗口的问题。
+
 ## Ask 与 Agent
 
 Ask 保留上下文选择、OCR 和修改确认。打开项目，在 AI 侧栏切换到 Agent，选择本机的 Codex、Claude Code 或 Google Antigravity。Codex 和 Claude Code 支持从侧栏开始登录。Antigravity 需先安装 Google 的 `agy` CLI，在终端运行 `agy` 完成 Google 登录，再回到 TeXora 点刷新。已有登录状态会自动识别。 [Antigravity CLI 安装与登录](https://antigravity.google/docs/cli/getting-started)

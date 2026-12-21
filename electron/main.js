@@ -342,17 +342,31 @@ app.whenReady().then(async () => {
   });
 });
 
+const stopActiveProcesses = () => {
+  try { compiler.stop(); } catch {}
+  try { overleafLive._mirrorCompiler?.stop?.(); } catch {}
+  try { void overleafLive.disconnect().catch(() => {}); } catch {}
+};
+
 app.on('window-all-closed', () => {
   if (store.get('build.cleanOnExit', false)) {
     try { compiler.clean(false); } catch {}
   }
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin') {
+    stopActiveProcesses();
+    app.quit();
+  }
 });
 
 app.on('before-quit', () => {
   try {
     if (win && !win.isDestroyed() && !win.isMaximized()) store.set('ui.window', win.getBounds());
   } catch {}
+  stopActiveProcesses();
+});
+
+app.on('will-quit', () => {
+  stopActiveProcesses();
 });
 
 function setupMenu() {
