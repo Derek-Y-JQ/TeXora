@@ -202,7 +202,7 @@ async function boot() {
   if(info.initialFile)await openDocument(info.initialFile,{silent:true});
   for(const target of await api.takeOpenTargets())await openTarget(target);
   api.ready();
-  if (info.settings.appearance.uiStyle !== 'endfield' && !info.capture?.enabled) {
+  if (info.settings.appearance.uiStyle !== 'endfield' && !info.capture?.enabled && !info.secondary) {
     toast({title:'推荐使用 Endfield 主题风格', timeout:10000, onClick:() => {
       ctx.settingsUI.open('appearance');
       const control = document.querySelector('[data-setting="appearance.uiStyle"]');
@@ -284,19 +284,20 @@ function wireTitlebar() {
     const recent = (ctx.state.project.recent || []).slice(0, 8);
     const items = [
       { label: '打开文件夹…', icon: 'folder', key: 'Ctrl+O', onClick: () => ctx.cmd('project.open') },
+      { label: '在新窗口打开项目…', icon: 'external', key: 'Ctrl+Alt+O', onClick: () => ctx.cmd('project.openInNewWindow') },
+      { label: '新建窗口', icon: 'plus', key: 'Ctrl+Shift+N', onClick: () => ctx.cmd('window.new') },
+      { separator: true },
       { label: '新建文档…', icon: 'plus', key: 'Ctrl+N', onClick: () => ctx.cmd('project.new') },
       { label: '模板中心', icon: 'layers', onClick: () => ctx.cmd('templates.open') }
     ];
     if (recent.length) {
-      items.push({ separator: true }, { group: '最近项目' });
+      items.push({ separator: true }, { group: ctx.state.project.root ? '最近项目（Ctrl / ⌘ + 点击在新窗口打开）' : '最近项目' });
       for (const r of recent) {
         items.push({
           label: r.name || baseName(r.path),
           icon: 'folder',
           tooltip: r.path,
-          onClick: async () => {
-            await openProject(r.path);
-          }
+          onClick: (event) => openRecentProject(r.path, event)
         });
       }
     }
@@ -800,6 +801,12 @@ function wireIpc() {
   api.settings.onChange((next) => {
     const prevAppearance = JSON.stringify(ctx.state.settings.appearance || {});
     ctx.state.settings = next;
+    // Another window may have opened or removed a recent project.
+    const recent = next.ui?.recent || [];
+    if (JSON.stringify(recent) !== JSON.stringify(ctx.state.project.recent || [])) {
+      ctx.state.project.recent = recent;
+      if (!ctx.state.project.root) renderEmptyRecent(recent);
+    }
     setLanguage(next.general?.language);
     if (prevAppearance !== JSON.stringify(next.appearance || {})) applyAppearance();
     else {
@@ -1016,8 +1023,19 @@ async function onProjectOpened(proj, { openRoot = true, silent = false } = {}) {
   ctx.sidebar.refreshAll(true);
 }
 
+async function openProjectWindow(path) {
+  const res = await api.window.openProject(path);
+  if (!res?.ok && !res?.canceled) toast({ type: 'error', title: '打开项目失败', body: res?.error || '' });
+}
+
+function openRecentProject(path, event) {
+  return event?.ctrlKey || event?.metaKey ? openProjectWindow(path) : openProject(path);
+}
+
 let projectOpenRequest = 0;
 async function openProject(path) {
+  // Already open elsewhere: switch to that window before touching anything in this one.
+  if (path && (await api.project.focusOther(path))?.focused) return;
   if ([...ctx.state.docs.values()].some(doc => doc.dirty && !doc.isOverleafLive)) {
     const ok = await ctx.dialogs.confirm({ title: '切换项目', message: '当前项目有未保存的修改，保存全部文件后切换？', confirmText: '保存并切换' });
     if (!ok || !(await saveAll())) return;
@@ -1551,9 +1569,7 @@ function renderEmptyRecent(recent) {
     )
     .join('')}`;
   for (const item of $$('.empty-recent-item', box)) {
-    item.addEventListener('click', async () => {
-      await openProject(item.dataset.path);
-    });
+    item.addEventListener('click', (event) => openRecentProject(item.dataset.path, event));
   }
   for (const button of $$('.er-remove', box)) {
     button.addEventListener('click', (event) => {
@@ -3264,6 +3280,7 @@ async function applyCaptureView() {
 ctx.app = {
   // projects
   openProject,
+  openProjectWindow,
   openOverleafLive,
   disconnectOverleafLive,
   openOverleafSettings,

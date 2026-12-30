@@ -33,6 +33,8 @@ export function createCommands() {
 
   /* ------------------------------------------------------------- projects */
   register({ id: 'project.open', title: '打开项目文件夹', group: '项目', icon: 'folder', keys: 'Ctrl+O', run: () => ctx.app.openProject() });
+  register({ id: 'project.openInNewWindow', title: '在新窗口打开项目…', group: '项目', icon: 'external', keys: 'Ctrl+Alt+O', run: () => ctx.app.openProjectWindow() });
+  register({ id: 'window.new', title: '新建窗口', group: '项目', icon: 'plus', keys: 'Ctrl+Shift+N', run: () => ctx.api.window.create() });
   register({ id: 'project.new', title: '新建文档 / 项目向导', group: '项目', icon: 'plus', keys: 'Ctrl+N', run: () => ctx.dialogs.openNewProject() });
   register({ id: 'project.close', title: '关闭当前项目', group: '项目', icon: 'close', run: () => ctx.app.closeProject() });
   register({ id: 'project.refreshRoot', title: '重新识别主文档', group: '项目', icon: 'target', run: () => ctx.app.refreshRootFile() });
@@ -166,6 +168,8 @@ export function createCommands() {
     ['ctrl+o', 'project.open'],
     ['ctrl+shift+o', 'doc.open'],
     ['ctrl+n', 'project.new'],
+    ['ctrl+alt+o', 'project.openInNewWindow'],
+    ['ctrl+shift+n', 'window.new'],
     ['ctrl+w', 'doc.close'],
     ['ctrl+,', 'settings.open'],
     ['ctrl+shift+l', 'view.toggleTheme'],

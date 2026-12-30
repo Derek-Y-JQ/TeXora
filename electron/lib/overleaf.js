@@ -107,7 +107,7 @@ class Overleaf {
     await this.save(records);
     const rows=compare(record.base,lh,rh);
     const writable=['owner','readAndWrite','read-write'].includes(p.access);
-    const token=crypto.randomUUID();this.plans.clear();this.plans.set(token,{root,record,lh,rh,rows,expires:Date.now()+10*60*1000});
+    const token=crypto.randomUUID();for(const [key,plan] of this.plans)if(plan.root===root)this.plans.delete(key);this.plans.set(token,{root,record,lh,rh,rows,expires:Date.now()+10*60*1000});
     return {token,rows,access:p.access,writable,canApply:!rows.some(r=>r.action==='conflict')&&(writable||!rows.some(r=>['upload','deleteRemote'].includes(r.action)))};
   });}
   async apply(token) {return this.exclusive(async()=>{

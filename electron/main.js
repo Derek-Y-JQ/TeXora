@@ -5,13 +5,16 @@
  * TeX toolchain, keeps settings/history/state and supports screenshot capture
  * for automated visual verification.
  */
-const { app, BrowserWindow, ipcMain, protocol, net, shell, dialog: electronDialog, clipboard, Menu, nativeTheme, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, net, screen, shell, dialog: electronDialog, clipboard, Menu, nativeTheme, safeStorage } = require('electron');
 const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
 const os = require('node:os');
 
+const { AsyncLocalStorage } = require('node:async_hooks');
+
 const { Store } = require('./lib/store');
+const { WindowStore, projectKey, findOwner, chooseWindow, assignCacheNamespace } = require('./lib/window-scope');
 const { ProjectService, projectRootKey } = require('./lib/fsops');
 const { TexEnv, captureLoginShellEnv } = require('./lib/texenv');
 const { CodeTools, trustShellEscape } = require('./lib/code-tools');
@@ -77,17 +80,16 @@ const cliBuild=process.argv.includes('--build');
 const pendingOpenTargets=launchTargets(process.argv.slice(app.isPackaged?1:2));
 const primaryInstance=cliBuild||app.requestSingleInstanceLock({openTargets:pendingOpenTargets});
 if(!primaryInstance)app.quit();
-let initialFile='';
+let windowInitialized = false;
 app.on('second-instance',(_event,args,cwd,data)=>{
   // Chromium can reorder arguments and append the app directory on Windows.
   const targets=Array.isArray(data?.openTargets)?data.openTargets.filter(file=>typeof file==='string'):launchTargets(args.slice(app.isPackaged?1:2),cwd);
-  if(win&&!win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus();}
-  if(ready)for(const file of targets)send('app:open-target',file);else pendingOpenTargets.push(...targets);
+  if(!windowInitialized)pendingOpenTargets.push(...targets);
+  else if(targets.length)for(const file of targets)routeOpenTarget(file);
+  else if(contexts.size)activateWindow(currentContext());
+  else void openWindow();
 });
-app.on('open-file',(event,file)=>{event.preventDefault();if(ready)send('app:open-target',file);else {
-  pendingOpenTargets.push(file);
-  if (!win && app.isReady() && windowInitialized) createWindow();
-}});
+app.on('open-file',(event,file)=>{event.preventDefault();if(windowInitialized)routeOpenTarget(file);else pendingOpenTargets.push(file);});
 
 // ---------------------------------------------------------------- CLI options
 const argv = process.argv.slice(1);
@@ -130,54 +132,179 @@ protocol.registerSchemesAsPrivileged([
 // -------------------------------------------------------------------- services
 const store = new Store(USER_DATA);
 i18n.setLanguage(store.get('general.language', 'zh-CN'));
-const project = new ProjectService(store, USER_DATA);
-if(cliBuild)project.pushRecent=()=>{};
 const tex = new TexEnv(store, USER_DATA);
-const history = new History('', path.join(USER_DATA, 'history'));
 const ai = new AiService(store);
 const aiHistory = new AiHistory(path.join(USER_DATA, 'ai-history.json'));
-let git = new GitService(project);
-let win = null;
-let pdfPopoutWin = null;
-let lastPopoutPdf = null;
-let ready = false;
-let windowInitialized = false;
-const overleafSession = new OverleafSession(() => win,path.join(USER_DATA,'overleaf','browser'));
+const { AgentSession } = require('./lib/agent-session');
+
+// ------------------------------------------------------------- window contexts
+// One context per project window: everything tied to a project lives here.
+// Settings, the TeX environment, AI and the Overleaf account are shared.
+const contexts = new Set();
+let lastContext = null;
+let lastClosedRoot = '';
+const requestContext = new AsyncLocalStorage();
+const overleafSession = new OverleafSession(() => requestContext.getStore()?.win || currentContext()?.win, path.join(USER_DATA,'overleaf','browser'));
 const overleaf = new Overleaf({dir:path.join(USER_DATA,'overleaf'),transport:overleafSession});
 
-function send(channel, payload) {
-  if (win && !win.isDestroyed()) {
-    try { win.webContents.send(channel, payload); } catch {}
+function currentContext() {
+  if (lastContext && contexts.has(lastContext)) return lastContext;
+  return [...contexts].at(-1) || null;
+}
+
+function createContext({ primary = false } = {}) {
+  const ctx = { primary, win: null, pdfPopoutWin: null, lastPopoutPdf: null, ready: false, revealed: false, claim: '', initialFile: '', openTargets: [] };
+  const send = ctx.send = (channel, payload) => {
+    if (ctx.win && !ctx.win.isDestroyed()) {
+      try { ctx.win.webContents.send(channel, payload); } catch {}
+    }
+  };
+  ctx.store = new WindowStore(store);
+  ctx.project = new ProjectService(ctx.store, USER_DATA);
+  if (cliBuild) ctx.project.pushRecent = () => {};
+  ctx.history = new History('', path.join(USER_DATA, 'history'));
+  ctx.git = new GitService(ctx.project);
+  ctx.compiler = new Compiler({ store: ctx.store, project: ctx.project, tex, history: ctx.history, send, fallbackCacheRoot: USER_DATA });
+  ctx.agentSession = new AgentSession(send, USER_DATA, url => shell.openExternal(url));
+  ctx.codeTools = new CodeTools({ tex, store: ctx.store, project: ctx.project, userData: USER_DATA });
+  ctx.overleafLive = new OverleafLiveManager({
+    session: overleafSession,
+    parentWindow: () => ctx.win,
+    cacheDir: path.join(USER_DATA, 'overleaf', 'compile'),
+    mirrorDir: path.join(USER_DATA, 'overleaf', 'mirror'),
+    localCompilerOpts: { store: ctx.store, tex, send, fallbackCacheRoot: USER_DATA },
+    emitToRenderer: (event) => send('overleaf:liveEvent', event)
+  });
+  ctx.project.on('changed', (payload) => send('fs:changed', payload));
+  contexts.add(ctx);
+  return ctx;
+}
+
+function stopContext(ctx) {
+  try { ctx.compiler.stop(); } catch {}
+  try { ctx.overleafLive._mirrorCompiler?.stop?.(); } catch {}
+  try { ctx.agentSession.stop(); } catch {}
+  try { void ctx.overleafLive.disconnect().catch(() => {}); } catch {}
+}
+
+function disposeContext(ctx) {
+  if (!contexts.delete(ctx)) return;
+  if (lastContext === ctx) lastContext = null;
+  if (ctx.win) lastClosedRoot = ctx.project.root;
+  ctx.ready = false;
+  if (store.get('build.cleanOnExit', false)) {
+    try { ctx.compiler.clean(false); } catch {}
+  }
+  stopContext(ctx);
+  ctx.project.close();
+  if (ctx.pdfPopoutWin && !ctx.pdfPopoutWin.isDestroyed()) {
+    try { ctx.pdfPopoutWin.close(); } catch {}
+  }
+  ctx.pdfPopoutWin = null;
+  ctx.win = null;
+}
+
+/** Open a project in a window. The same project never runs in two windows: they would share one build cache. */
+async function openProjectIn(ctx, root) {
+  const claim = ctx.claim = projectKey(root);
+  try {
+    ctx.compiler.stop();
+    ctx.compiler.lastResult = null;
+    ctx.agentSession.stop();
+    const info = await ctx.project.open(root);
+    if (info.cancelled) return info;
+    assignCacheNamespace(contexts, ctx, ctx.project.root);
+    ctx.history.setRoot(ctx.project.root, store.get('files.historyMaxDays', 14));
+    ctx.git = new GitService(ctx.project);
+    return info;
+  } finally {
+    if (ctx.claim === claim) ctx.claim = '';
   }
 }
 
-const overleafLive = new OverleafLiveManager({
-  session: overleafSession,
-  cacheDir: path.join(USER_DATA, 'overleaf', 'compile'),
-  mirrorDir: path.join(USER_DATA, 'overleaf', 'mirror'),
-  localCompilerOpts: { store, tex, send, fallbackCacheRoot: USER_DATA },
-  emitToRenderer: (event) => send('overleaf:liveEvent', event)
-});
+function activateWindow(ctx) {
+  // A window still loading shows and focuses itself once its first frame is ready.
+  if (!ctx?.win || ctx.win.isDestroyed() || !ctx.revealed) return;
+  if (ctx.win.isMinimized()) ctx.win.restore();
+  ctx.win.show();
+  ctx.win.focus();
+}
 
-const compiler = new Compiler({ store, project, tex, history, send, fallbackCacheRoot: USER_DATA });
-const { AgentSession } = require('./lib/agent-session');
-const agentSession = new AgentSession(send, USER_DATA, url => shell.openExternal(url));
-handle('agent:list', () => agentSession.list());
-handle('agent:models', (id, refresh) => agentSession.models(id,project.root,refresh === true));
-handle('agent:environment', () => agentSession.environment());
-handle('agent:status', id => agentSession.status(id));
-handle('agent:login-code', code => agentSession.loginCode(code));
-handle('agent:history', id => agentSession.history(id, project.root));
-handle('agent:start', (id,kind,request) => agentSession.start(id, project.root,kind,{...request,cacheDir:project.root ? compiler.cacheDir() : ''}));
-handle('agent:stop', () => agentSession.stop());
-const codeTools = new CodeTools({ tex, store, project, userData: USER_DATA });
+function deliverTarget(ctx, file) {
+  if (ctx.ready) ctx.send('app:open-target', file);
+  else ctx.openTargets.push(file);
+  activateWindow(ctx);
+}
+
+async function openWindow({ root = '', file = '', rootFile = '' } = {}) {
+  const owner = findOwner(contexts, root);
+  if (owner) {
+    if (file) deliverTarget(owner, file);
+    else activateWindow(owner);
+    return owner;
+  }
+  const ctx = createContext();
+  if (root) {
+    try {
+      await openProjectIn(ctx, root);
+      if (rootFile) ctx.project.rootFile = rootFile;
+      ctx.initialFile = file;
+    } catch (err) {
+      disposeContext(ctx);
+      throw err;
+    }
+  }
+  createWindow(ctx);
+  return ctx;
+}
+
+// Files handed over by the system are routed one by one, so two files of one project share a window.
+let routeQueue = Promise.resolve();
+function routeOpenTarget(file) {
+  routeQueue = routeQueue.then(async () => {
+    let target = null;
+    try { target = await resolveOpenTarget(file); } catch {}
+    // An unreadable target still goes to a window, which reports the error.
+    const ctx = target ? chooseWindow(contexts, target, currentContext()) : currentContext();
+    if (!ctx && target && target.kind !== 'pdf') return openWindow(target);
+    const receiver = ctx || await openWindow();
+    if (target?.root && !receiver.project.root) {
+      // Reserve the empty window until its renderer has opened the project.
+      const claim = receiver.claim = projectKey(target.root);
+      setTimeout(() => { if (receiver.claim === claim) receiver.claim = ''; }, 15000).unref();
+    }
+    deliverTarget(receiver, file);
+  }).catch((err) => console.error('[open-target]', err.message));
+  return routeQueue;
+}
+
+handle('agent:list', (ctx) => ctx.agentSession.list());
+handle('agent:models', (ctx, id, refresh) => ctx.agentSession.models(id,ctx.project.root,refresh === true));
+handle('agent:environment', (ctx) => ctx.agentSession.environment());
+handle('agent:status', (ctx, id) => ctx.agentSession.status(id));
+handle('agent:login-code', (ctx, code) => ctx.agentSession.loginCode(code));
+handle('agent:history', (ctx, id) => ctx.agentSession.history(id, ctx.project.root));
+handle('agent:start', (ctx, id,kind,request) => ctx.agentSession.start(id, ctx.project.root,kind,{...request,cacheDir:ctx.project.root ? ctx.compiler.cacheDir() : ''}));
+handle('agent:stop', (ctx) => ctx.agentSession.stop());
 
 // --------------------------------------------------------------------- window
-function createWindow() {
-  const saved = store.get('ui.window', null);
+/** New windows step down-right from the current one instead of covering it exactly. */
+function initialBounds() {
+  const from = currentContext()?.win;
+  if (!from || from.isDestroyed()) {
+    const saved = store.get('ui.window', null);
+    return { width: saved?.width || 1480, height: saved?.height || 920, x: saved?.x, y: saved?.y };
+  }
+  const { x, y, width, height } = from.getNormalBounds();
+  const area = screen.getDisplayMatching({ x, y, width, height }).workArea;
+  const fits = x + 32 + width <= area.x + area.width && y + 32 + height <= area.y + area.height;
+  return { width, height, x: fits ? x + 32 : area.x, y: fits ? y + 32 : area.y };
+}
+
+function createWindow(ctx) {
   const bounds = capture.enabled
     ? { width: capture.width, height: capture.height }
-    : { width: saved?.width || 1480, height: saved?.height || 920, x: saved?.x, y: saved?.y };
+    : initialBounds();
 
   const appearance = store.get('appearance') || {};
   const initialStyle = appearance.uiStyle === 'endfield' ? 'endfield' : 'studio';
@@ -192,7 +319,7 @@ function createWindow() {
     ? (initialTheme === 'light' ? '#f4f4f2' : '#191919')
     : (initialTheme === 'light' ? '#f4f5f8' : '#0d0f16');
 
-  win = new BrowserWindow({
+  const win = ctx.win = new BrowserWindow({
     ...bounds,
     minWidth: 900,
     minHeight: 680,
@@ -212,6 +339,10 @@ function createWindow() {
       backgroundThrottling: false
     }
   });
+
+  win.setMenuBarVisibility(false);
+  lastContext = ctx;
+  win.on('focus', () => { lastContext = ctx; });
 
   const query = new URLSearchParams();
   query.set('bootStyle', initialStyle);
@@ -238,8 +369,8 @@ function createWindow() {
   let shown = false;
   let showFallback = null;
   const revealWindow = () => {
-    if (shown || !win || win.isDestroyed()) return;
-    shown = true;
+    if (shown || win.isDestroyed()) return;
+    shown = ctx.revealed = true;
     if (showFallback) { clearTimeout(showFallback); showFallback = null; }
     win.show();
     if (capture.enabled) win.setBounds({ x: 0, y: 0, width: capture.width, height: capture.height });
@@ -250,24 +381,15 @@ function createWindow() {
   });
 
   const persist = () => {
-    if (!win || win.isDestroyed() || win.isMaximized() || win.isFullScreen()) return;
+    if (win.isDestroyed() || win.isMaximized() || win.isFullScreen()) return;
     store.set('ui.window', win.getBounds());
   };
   win.on('resize', debounce(persist, 400));
   win.on('move', debounce(persist, 400));
-  win.on('maximize', () => send('window:state', { maximized: true }));
-  win.on('unmaximize', () => send('window:state', { maximized: false }));
-  win.webContents.on('did-start-navigation', (_event,_url,inPlace,mainFrame) => { if (mainFrame && !inPlace) agentSession.stop(); });
-  win.on('closed', () => {
-    agentSession.stop();
-    void overleafLive.disconnect().catch(() => {});
-    if (pdfPopoutWin && !pdfPopoutWin.isDestroyed()) {
-      try { pdfPopoutWin.close(); } catch {}
-    }
-    pdfPopoutWin = null;
-    win = null;
-    ready = false;
-  });
+  win.on('maximize', () => ctx.send('window:state', { maximized: true }));
+  win.on('unmaximize', () => ctx.send('window:state', { maximized: false }));
+  win.webContents.on('did-start-navigation', (_event,_url,inPlace,mainFrame) => { if (mainFrame && !inPlace) ctx.agentSession.stop(); });
+  win.on('closed', () => disposeContext(ctx));
   win.webContents.on('will-prevent-unload', event => {
     const response = dialog.showMessageBoxSync(win, {
       type: 'warning', title: '未保存的修改',
@@ -309,68 +431,69 @@ app.whenReady().then(async () => {
   if(cliBuild&&!pendingOpenTargets.length){console.error('请指定 --project=<项目目录或主文档>');app.exit(2);return;}
   registerProtocols(protocol, DIST);
 
+  const ctx = createContext({ primary: true });
   const cliTarget=pendingOpenTargets.shift();
   const cliProject = capture.project || cliTarget;
   if (cliProject) {
     try {
       const target=await resolveOpenTarget(cliProject);
-      if(target.kind!=='pdf'){await project.open(target.root);if(target.rootFile)project.rootFile=target.rootFile;}
-      initialFile=target.file||'';
-    } catch (err) { pendingOpenTargets.unshift(cliProject);console.error('[startup] project open failed', err.message); }
+      if(target.kind!=='pdf'){await openProjectIn(ctx,target.root);if(target.rootFile)ctx.project.rootFile=target.rootFile;}
+      ctx.initialFile=target.file||'';
+    } catch (err) { ctx.openTargets.push(cliProject);console.error('[startup] project open failed', err.message); }
   } else if (store.get('general.reopenLastProject', false)) {
     const last = store.get('ui.lastProject', '');
     if (last && fs.existsSync(last)) {
-      try { await project.open(last); } catch {}
+      try { await openProjectIn(ctx, last); } catch {}
     }
   }
   tex.detect();
   try { ai.ensureBuiltinSkill(path.join(__dirname, '..', 'skills', 'lieflat-less-ai-tone.md')); } catch (err) { console.warn('[skill]', err.message); }
   tex.version().then((v) => { if(v){tex.cache.version = v; tex._writeCache();} }).catch(() => {});
-  history.setRoot(project.root, store.get('files.historyMaxDays', 14));
+  if (!ctx.project.root) ctx.history.setRoot('', store.get('files.historyMaxDays', 14));
 
   if(cliBuild){
-    try{const result=await compiler.build({engine:arg('engine','')||undefined});console.log(JSON.stringify(result));app.exit(result.ok?0:1);}
+    try{const result=await ctx.compiler.build({engine:arg('engine','')||undefined});console.log(JSON.stringify(result));app.exit(result.ok?0:1);}
     catch(error){console.error(error.message);app.exit(1);}return;
   }
 
-  createWindow();
+  createWindow(ctx);
   windowInitialized = true;
   setupMenu();
+  for (const file of pendingOpenTargets.splice(0)) routeOpenTarget(file);
 
   app.on('activate', () => {
-    if (!win) createWindow();
+    // macOS: clicking the Dock icon after closing every window brings the last project back.
+    if (!contexts.size) openWindow({ root: lastClosedRoot && fs.existsSync(lastClosedRoot) ? lastClosedRoot : '' }).catch((err) => console.error('[activate]', err.message));
   });
 });
 
-const stopActiveProcesses = () => {
-  try { compiler.stop(); } catch {}
-  try { overleafLive._mirrorCompiler?.stop?.(); } catch {}
-  try { void overleafLive.disconnect().catch(() => {}); } catch {}
-};
-
+// Closing a window disposes its context, including cleanOnExit and running builds.
 app.on('window-all-closed', () => {
-  if (store.get('build.cleanOnExit', false)) {
-    try { compiler.clean(false); } catch {}
-  }
-  if (process.platform !== 'darwin') {
-    stopActiveProcesses();
-    app.quit();
-  }
+  if (process.platform !== 'darwin') app.quit();
 });
 
 app.on('before-quit', () => {
+  // Nothing is stopped here: an unsaved-changes prompt can still cancel the quit.
   try {
+    const win = currentContext()?.win;
     if (win && !win.isDestroyed() && !win.isMaximized()) store.set('ui.window', win.getBounds());
   } catch {}
-  stopActiveProcesses();
 });
 
 app.on('will-quit', () => {
-  stopActiveProcesses();
+  for (const ctx of [...contexts]) stopContext(ctx);
 });
 
 function setupMenu() {
+  const newWindow = { label: '新建窗口', click: () => void openWindow() };
   const template = [
+    {
+      label: '项目',
+      submenu: [
+        { ...newWindow, accelerator: 'CmdOrCtrl+Shift+N' },
+        { label: '在新窗口打开项目…', accelerator: 'CmdOrCtrl+Alt+O', click: () => void pickProjectWindow(currentContext()) }
+      ]
+    },
     {
       label: '编辑',
       submenu: [
@@ -400,17 +523,27 @@ function setupMenu() {
   }
   const menu = Menu.buildFromTemplate(i18n.menu(template));
   Menu.setApplicationMenu(menu);
-  if (win) win.setMenuBarVisibility(false);
+  if (isMac) app.dock?.setMenu(Menu.buildFromTemplate(i18n.menu([newWindow])));
+  for (const { win } of contexts) if (win && !win.isDestroyed()) win.setMenuBarVisibility(false);
 }
 
 // ------------------------------------------------------------------ IPC utils
+function contextOf(frame) {
+  for (const ctx of contexts) {
+    for (const win of [ctx.win, ctx.pdfPopoutWin]) {
+      if (win && !win.isDestroyed() && frame === win.webContents.mainFrame) return ctx;
+    }
+  }
+  return null;
+}
+
+/** Register an IPC handler. fn receives the context of the calling window first. */
 function handle(channel, fn) {
   ipcMain.handle(channel, async (event, ...args) => {
     try {
-      const fromMain = win && event.senderFrame === win.webContents.mainFrame;
-      const fromPopout = pdfPopoutWin && !pdfPopoutWin.isDestroyed() && event.senderFrame === pdfPopoutWin.webContents.mainFrame;
-      if (!fromMain && !fromPopout) throw Error('无效的窗口请求');
-      return await fn(...args);
+      const ctx = contextOf(event.senderFrame);
+      if (!ctx) throw Error('无效的窗口请求');
+      return await requestContext.run(ctx, () => fn(ctx, ...args));
     } catch (err) {
       console.error(`[ipc] ${channel}`, err);
       return { ok: false, error: err.message || String(err) };
@@ -418,20 +551,24 @@ function handle(channel, fn) {
   });
 }
 
-function sendToPopout(channel, payload) {
-  if (pdfPopoutWin && !pdfPopoutWin.isDestroyed()) {
-    try { pdfPopoutWin.webContents.send(channel, payload); } catch {}
+function sendAll(channel, payload) {
+  for (const ctx of contexts) ctx.send(channel, payload);
+}
+
+function sendToPopout(ctx, channel, payload) {
+  if (ctx.pdfPopoutWin && !ctx.pdfPopoutWin.isDestroyed()) {
+    try { ctx.pdfPopoutWin.webContents.send(channel, payload); } catch {}
   }
 }
 
-function openPdfPopoutWindow(payload = {}) {
-  lastPopoutPdf = { ...payload };
-  if (pdfPopoutWin && !pdfPopoutWin.isDestroyed()) {
-    if (pdfPopoutWin.isMinimized()) pdfPopoutWin.restore();
-    pdfPopoutWin.show();
-    pdfPopoutWin.focus();
-    if (payload.title) pdfPopoutWin.setTitle(payload.title);
-    sendToPopout('pdf:popoutUpdate', lastPopoutPdf);
+function openPdfPopoutWindow(ctx, payload = {}) {
+  ctx.lastPopoutPdf = { ...payload };
+  if (ctx.pdfPopoutWin && !ctx.pdfPopoutWin.isDestroyed()) {
+    if (ctx.pdfPopoutWin.isMinimized()) ctx.pdfPopoutWin.restore();
+    ctx.pdfPopoutWin.show();
+    ctx.pdfPopoutWin.focus();
+    if (payload.title) ctx.pdfPopoutWin.setTitle(payload.title);
+    sendToPopout(ctx, 'pdf:popoutUpdate', ctx.lastPopoutPdf);
     return { ok: true };
   }
 
@@ -448,10 +585,10 @@ function openPdfPopoutWindow(payload = {}) {
     ? (theme === 'light' ? '#f4f4f2' : '#191919')
     : (theme === 'light' ? '#f4f5f8' : '#0d0f16');
 
-  pdfPopoutWin = new BrowserWindow({
+  ctx.pdfPopoutWin = new BrowserWindow({
     width: saved?.width || 880,
     height: saved?.height || 980,
-    ...(typeof saved?.x === 'number' && typeof saved?.y === 'number' ? { x: saved.x, y: saved.y } : {}),
+    ...(typeof saved?.x === 'number' && typeof saved?.y === 'number' && ![...contexts].some((item) => item.pdfPopoutWin) ? { x: saved.x, y: saved.y } : {}),
     minWidth: 420,
     minHeight: 420,
     show: false,
@@ -480,105 +617,115 @@ function openPdfPopoutWindow(payload = {}) {
   });
   if (appearance.compact) query.set('bootCompact', '1');
   if (appearance.reduceMotion) query.set('bootReduceMotion', '1');
-  pdfPopoutWin.loadURL('app://texora/index.html?' + query.toString());
+  ctx.pdfPopoutWin.loadURL('app://texora/index.html?' + query.toString());
 
-  pdfPopoutWin.once('ready-to-show', () => {
-    pdfPopoutWin?.show();
+  ctx.pdfPopoutWin.once('ready-to-show', () => {
+    ctx.pdfPopoutWin?.show();
   });
-  pdfPopoutWin.webContents.once('did-finish-load', () => {
-    if (lastPopoutPdf) sendToPopout('pdf:popoutUpdate', lastPopoutPdf);
+  ctx.pdfPopoutWin.webContents.once('did-finish-load', () => {
+    if (ctx.lastPopoutPdf) sendToPopout(ctx, 'pdf:popoutUpdate', ctx.lastPopoutPdf);
   });
 
   const persistPopout = () => {
-    if (!pdfPopoutWin || pdfPopoutWin.isDestroyed() || pdfPopoutWin.isMaximized() || pdfPopoutWin.isFullScreen()) return;
-    store.set('ui.pdfPopoutWindow', pdfPopoutWin.getBounds());
+    if (!ctx.pdfPopoutWin || ctx.pdfPopoutWin.isDestroyed() || ctx.pdfPopoutWin.isMaximized() || ctx.pdfPopoutWin.isFullScreen()) return;
+    store.set('ui.pdfPopoutWindow', ctx.pdfPopoutWin.getBounds());
   };
-  pdfPopoutWin.on('resize', debounce(persistPopout, 400));
-  pdfPopoutWin.on('move', debounce(persistPopout, 400));
-  pdfPopoutWin.on('closed', () => { pdfPopoutWin = null; });
+  ctx.pdfPopoutWin.on('resize', debounce(persistPopout, 400));
+  ctx.pdfPopoutWin.on('move', debounce(persistPopout, 400));
+  ctx.pdfPopoutWin.on('closed', () => { ctx.pdfPopoutWin = null; });
   return { ok: true };
 }
 
 function broadcastSettings() {
-  send('settings:changed', store.all());
-  sendToPopout('settings:changed', store.all());
+  for (const ctx of contexts) {
+    const settings = ctx.store.all();
+    ctx.send('settings:changed', settings);
+    sendToPopout(ctx, 'settings:changed', settings);
+  }
 }
 
-handle('pdf:popoutOpen', async (payload) => openPdfPopoutWindow(payload || {}));
-handle('pdf:popoutUpdate', async (payload) => {
-  lastPopoutPdf = payload || lastPopoutPdf;
-  if (pdfPopoutWin && !pdfPopoutWin.isDestroyed()) {
-    if (payload?.title) pdfPopoutWin.setTitle(payload.title);
-    sendToPopout('pdf:popoutUpdate', lastPopoutPdf);
+handle('pdf:popoutOpen', async (ctx, payload) => openPdfPopoutWindow(ctx, payload || {}));
+handle('pdf:popoutUpdate', async (ctx, payload) => {
+  ctx.lastPopoutPdf = payload || ctx.lastPopoutPdf;
+  if (ctx.pdfPopoutWin && !ctx.pdfPopoutWin.isDestroyed()) {
+    if (payload?.title) ctx.pdfPopoutWin.setTitle(payload.title);
+    sendToPopout(ctx, 'pdf:popoutUpdate', ctx.lastPopoutPdf);
   }
-  return { ok: true, open: Boolean(pdfPopoutWin && !pdfPopoutWin.isDestroyed()) };
+  return { ok: true, open: Boolean(ctx.pdfPopoutWin && !ctx.pdfPopoutWin.isDestroyed()) };
 });
-handle('pdf:popoutClose', async () => {
-  if (pdfPopoutWin && !pdfPopoutWin.isDestroyed()) pdfPopoutWin.close();
+handle('pdf:popoutClose', async (ctx) => {
+  if (ctx.pdfPopoutWin && !ctx.pdfPopoutWin.isDestroyed()) ctx.pdfPopoutWin.close();
   return { ok: true };
 });
-handle('pdf:popoutState', async () => ({ ok: true, pdf: lastPopoutPdf }));
-handle('pdf:popoutGoto', async (loc) => {
-  if (win && !win.isDestroyed()) {
-    if (win.isMinimized()) win.restore();
-    win.focus();
-    send('pdf:popoutGoto', loc);
+handle('pdf:popoutState', async (ctx) => ({ ok: true, pdf: ctx.lastPopoutPdf }));
+handle('pdf:popoutGoto', async (ctx, loc) => {
+  if (ctx.win && !ctx.win.isDestroyed()) {
+    if (ctx.win.isMinimized()) ctx.win.restore();
+    ctx.win.focus();
+    ctx.send('pdf:popoutGoto', loc);
   }
   return { ok: true };
 });
-handle('pdf:popoutFlash', async (target) => {
-  sendToPopout('pdf:popoutFlash', target);
+handle('pdf:popoutFlash', async (ctx, target) => {
+  sendToPopout(ctx, 'pdf:popoutFlash', target);
   return { ok: true };
 });
 
-handle('overleaf:login',async()=>{if(overleaf.busy)throw Error('请等待当前 Overleaf 操作完成');await overleafSession.login(()=>send('overleaf:loginComplete',{ok:true}));return {ok:true};});
-handle('overleaf:logout',async()=>{if(overleaf.busy)throw Error('请等待同步完成');await overleafLive.disconnect();await overleafSession.logout();overleaf.plans.clear();return {ok:true};});
-handle('overleaf:projects',async()=>({ok:true,projects:await overleaf.projects()}));
-handle('overleaf:load',async (id,requestId)=>{
+handle('overleaf:login',async ()=>{if(overleaf.busy)throw Error('请等待当前 Overleaf 操作完成');await overleafSession.login(()=>sendAll('overleaf:loginComplete',{ok:true}));return {ok:true};});
+handle('overleaf:logout',async ()=>{if(overleaf.busy)throw Error('请等待同步完成');await Promise.all([...contexts].map(item=>item.overleafLive.disconnect()));await overleafSession.logout();overleaf.plans.clear();return {ok:true};});
+handle('overleaf:projects',async ()=>({ok:true,projects:await overleaf.projects()}));
+handle('overleaf:load',async (ctx, id,requestId)=>{
   if(typeof requestId!=='string'||!/^[\w-]{1,80}$/.test(requestId))throw Error('无效的项目加载请求');
-  return {ok:true,...await overleaf.load(id,progress=>send('overleaf:loadProgress',{...progress,requestId}))};
+  return {ok:true,...await overleaf.load(id,progress=>ctx.send('overleaf:loadProgress',{...progress,requestId}))};
 });
-handle('overleaf:binding',async()=>({ok:true,binding:await overleaf.binding(project.root)}));
-handle('overleaf:plan',async()=>({ok:true,...await overleaf.plan(project.root)}));
-handle('overleaf:apply',async token=>{if(overleafSession.loginWindow)throw Error('请先关闭 Overleaf 登录窗口，再确认同步');const plan=overleaf.plans.get(token);if(plan?.root!==project.root)throw Error('当前项目已切换，请重新检查');return {ok:true,...await overleaf.apply(token)};});
-handle('overleaf:liveConnect',async id=>({ok:true,...await overleafLive.connect(id)}));
-handle('overleaf:liveDisconnect',async()=>{await overleafLive.disconnect();return {ok:true};});
-handle('overleaf:liveState',async()=>({ok:true,...overleafLive.state()}));
-handle('overleaf:liveJoinDoc',async docIdOrPath=>({ok:true,...await overleafLive.joinDoc(docIdOrPath)}));
-handle('overleaf:liveLeaveDoc',async docIdOrPath=>({ok:true,...await overleafLive.leaveDoc(docIdOrPath)}));
-handle('overleaf:liveApplyChanges',async (docIdOrPath,changes,finalText)=>({ok:true,...overleafLive.applyLocalChanges(docIdOrPath,changes,finalText)}));
-handle('overleaf:liveCompile',async opts=>await overleafLive.compile(opts||{}));
-handle('overleaf:liveCompileLocal',async opts=>await overleafLive.compileLocal(opts||{}));
-handle('overleaf:liveSyncMirror',async opts=>await overleafLive.syncMirror(opts||{}));
-handle('overleaf:liveCleanMirror',async includePdf=>await overleafLive.cleanLocalMirrorCache(Boolean(includePdf)));
-handle('overleaf:liveStopCompile',async()=>await overleafLive.stopCompile());
-handle('overleaf:liveSyncForward',async (file,line,col)=>await overleafLive.synctexForward(file,line,col));
-handle('overleaf:liveSyncInverse',async (page,x,y)=>await overleafLive.synctexInverse(page,x,y));
-handle('overleaf:liveUpdatePosition',async (docIdOrPath,row,col)=>overleafLive.updatePosition(docIdOrPath,row,col));
-handle('overleaf:liveCreateDoc',async (parent,name)=>await overleafLive.createDoc(parent,name));
-handle('overleaf:liveCreateFolder',async (parent,name)=>await overleafLive.createFolder(parent,name));
-handle('overleaf:liveRename',async (target,newName)=>await overleafLive.renameEntity(target,newName));
-handle('overleaf:liveMove',async (target,destFolder)=>await overleafLive.moveEntity(target,destFolder));
-handle('overleaf:liveDelete',async target=>await overleafLive.deleteEntity(target));
-handle('overleaf:liveSetRootDoc',async target=>await overleafLive.setRootDoc(target));
-handle('overleaf:liveUploadFile',async (parent,localPath)=>await overleafLive.uploadFile(parent,localPath));
-handle('overleaf:liveFetchFile',async target=>await overleafLive.fetchFile(target));
-handle('overleaf:liveUpdateSettings',async patch=>await overleafLive.updateSettings(patch));
-handle('overleaf:liveClearCompileCache',async()=>await overleafLive.clearCompileCache());
-handle('overleaf:liveFetchHistory',async opts=>await overleafLive.fetchHistory(opts||{}));
-handle('overleaf:liveFetchHistoryDiff',async opts=>await overleafLive.fetchHistoryDiff(opts||{}));
-handle('overleaf:liveSearch',async opts=>await overleafLive.searchProject(opts||{}));
-handle('overleaf:liveFetchChat',async opts=>await overleafLive.fetchChatMessages(opts||{}));
-handle('overleaf:liveSendChat',async content=>await overleafLive.sendChatMessage(content));
-handle('overleaf:liveFetchComments',async()=>await overleafLive.fetchCommentThreads());
-handle('overleaf:liveAddComment',async payload=>await overleafLive.addCommentThread(payload||{}));
-handle('overleaf:liveReplyComment',async (threadId,content)=>await overleafLive.replyCommentThread(threadId,content));
-handle('overleaf:liveResolveComment',async threadId=>await overleafLive.resolveCommentThread(threadId));
-handle('overleaf:liveReopenComment',async threadId=>await overleafLive.reopenCommentThread(threadId));
-handle('overleaf:liveDeleteComment',async threadId=>await overleafLive.deleteCommentThread(threadId));
+handle('overleaf:binding',async (ctx)=>({ok:true,binding:await overleaf.binding(ctx.project.root)}));
+handle('overleaf:plan',async (ctx)=>({ok:true,...await overleaf.plan(ctx.project.root)}));
+handle('overleaf:apply',async (ctx, token)=>{if(overleafSession.loginWindow)throw Error('请先关闭 Overleaf 登录窗口，再确认同步');const plan=overleaf.plans.get(token);if(plan?.root!==ctx.project.root)throw Error('当前项目已切换，请重新检查');return {ok:true,...await overleaf.apply(token)};});
+handle('overleaf:liveConnect',async (ctx, id)=>{
+  // Two live sessions of one project would write the same local mirror.
+  const owner=[...contexts].find(item=>item!==ctx&&item.overleafLive.projectId===id);
+  if(owner){activateWindow(owner);throw Error('此 Overleaf 项目已在另一个窗口中打开');}
+  const result=await ctx.overleafLive.connect(id);
+  assignCacheNamespace(contexts,ctx,'overleaf:'+id);
+  return {ok:true,...result};
+});
+handle('overleaf:liveDisconnect',async (ctx)=>{await ctx.overleafLive.disconnect();return {ok:true};});
+handle('overleaf:liveState',async ()=>({ok:true,...overleafLive.state()}));
+handle('overleaf:liveJoinDoc',async (ctx, docIdOrPath)=>({ok:true,...await ctx.overleafLive.joinDoc(docIdOrPath)}));
+handle('overleaf:liveLeaveDoc',async (ctx, docIdOrPath)=>({ok:true,...await ctx.overleafLive.leaveDoc(docIdOrPath)}));
+handle('overleaf:liveApplyChanges',async (ctx, docIdOrPath,changes,finalText)=>({ok:true,...overleafLive.applyLocalChanges(docIdOrPath,changes,finalText)}));
+handle('overleaf:liveCompile',async (ctx, opts)=>await ctx.overleafLive.compile(opts||{}));
+handle('overleaf:liveCompileLocal',async (ctx, opts)=>await ctx.overleafLive.compileLocal(opts||{}));
+handle('overleaf:liveSyncMirror',async (ctx, opts)=>await ctx.overleafLive.syncMirror(opts||{}));
+handle('overleaf:liveCleanMirror',async (ctx, includePdf)=>await ctx.overleafLive.cleanLocalMirrorCache(Boolean(includePdf)));
+handle('overleaf:liveStopCompile',async (ctx)=>await ctx.overleafLive.stopCompile());
+handle('overleaf:liveSyncForward',async (ctx, file,line,col)=>await ctx.overleafLive.synctexForward(file,line,col));
+handle('overleaf:liveSyncInverse',async (ctx, page,x,y)=>await ctx.overleafLive.synctexInverse(page,x,y));
+handle('overleaf:liveUpdatePosition',async (ctx, docIdOrPath,row,col)=>ctx.overleafLive.updatePosition(docIdOrPath,row,col));
+handle('overleaf:liveCreateDoc',async (ctx, parent,name)=>await ctx.overleafLive.createDoc(parent,name));
+handle('overleaf:liveCreateFolder',async (ctx, parent,name)=>await ctx.overleafLive.createFolder(parent,name));
+handle('overleaf:liveRename',async (ctx, target,newName)=>await ctx.overleafLive.renameEntity(target,newName));
+handle('overleaf:liveMove',async (ctx, target,destFolder)=>await ctx.overleafLive.moveEntity(target,destFolder));
+handle('overleaf:liveDelete',async (ctx, target)=>await ctx.overleafLive.deleteEntity(target));
+handle('overleaf:liveSetRootDoc',async (ctx, target)=>await ctx.overleafLive.setRootDoc(target));
+handle('overleaf:liveUploadFile',async (ctx, parent,localPath)=>await ctx.overleafLive.uploadFile(parent,localPath));
+handle('overleaf:liveFetchFile',async (ctx, target)=>await ctx.overleafLive.fetchFile(target));
+handle('overleaf:liveUpdateSettings',async (ctx, patch)=>await ctx.overleafLive.updateSettings(patch));
+handle('overleaf:liveClearCompileCache',async (ctx)=>await ctx.overleafLive.clearCompileCache());
+handle('overleaf:liveFetchHistory',async (ctx, opts)=>await ctx.overleafLive.fetchHistory(opts||{}));
+handle('overleaf:liveFetchHistoryDiff',async (ctx, opts)=>await ctx.overleafLive.fetchHistoryDiff(opts||{}));
+handle('overleaf:liveSearch',async (ctx, opts)=>await ctx.overleafLive.searchProject(opts||{}));
+handle('overleaf:liveFetchChat',async (ctx, opts)=>await ctx.overleafLive.fetchChatMessages(opts||{}));
+handle('overleaf:liveSendChat',async (ctx, content)=>await ctx.overleafLive.sendChatMessage(content));
+handle('overleaf:liveFetchComments',async (ctx)=>await ctx.overleafLive.fetchCommentThreads());
+handle('overleaf:liveAddComment',async (ctx, payload)=>await ctx.overleafLive.addCommentThread(payload||{}));
+handle('overleaf:liveReplyComment',async (ctx, threadId,content)=>await ctx.overleafLive.replyCommentThread(threadId,content));
+handle('overleaf:liveResolveComment',async (ctx, threadId)=>await ctx.overleafLive.resolveCommentThread(threadId));
+handle('overleaf:liveReopenComment',async (ctx, threadId)=>await ctx.overleafLive.reopenCommentThread(threadId));
+handle('overleaf:liveDeleteComment',async (ctx, threadId)=>await ctx.overleafLive.deleteCommentThread(threadId));
 
 // ----------------------------------------------------------------- app / window
-handle('app:systemFonts', async () => {
+handle('app:systemFonts', async (ctx) => {
   try {
     if (isMac) return { ok: true, fonts: (await tex.fonts()).filter(font => font.kind === 'mono').map(font => font.name) };
     const { execFile } = require('node:child_process');
@@ -613,7 +760,7 @@ function githubRepo() {
   return m ? m[1] + '/' + m[2].replace(/\.git$/i, '') : '';
 }
 
-handle('update:check', async () => {
+handle('update:check', async (ctx) => {
   try {
     return await checkForUpdates({ repo: githubRepo(), current: app.getVersion() });
   } catch (err) {
@@ -621,7 +768,7 @@ handle('update:check', async () => {
   }
 });
 
-handle('app:info', async () => ({
+handle('app:info', async (ctx) => ({
   version: app.getVersion(),
   electron: process.versions.electron,
   chrome: process.versions.chrome,
@@ -631,46 +778,47 @@ handle('app:info', async () => ({
   osVersion: os.release(),
   home: os.homedir(),
   git: findGit() || '',
-  initialProject: project.info(),
-  initialFile,
-  settings: store.all(),
+  initialProject: ctx.project.info(),
+  initialFile: ctx.initialFile,
+  secondary: !ctx.primary,
+  settings: ctx.store.all(),
   capture: { enabled: capture.enabled, view: capture.view, subview: capture.subview, theme: capture.theme }
 }));
-handle('app:ready', async () => {
-  ready = true;
+handle('app:ready', async (ctx) => {
+  ctx.ready = true;
   return { ok: true };
 });
-handle('app:takeOpenTargets',async()=>{ready=true;return pendingOpenTargets.splice(0);});
-handle('app:resolveOpenTarget',async file=>({ok:true,...await resolveOpenTarget(file)}));
-handle('window:minimize', async () => { win?.minimize(); return { ok: true }; });
-handle('window:toggleMaximize', async () => {
-  if (!win) return { ok: false };
-  if (win.isMaximized()) win.unmaximize();
-  else win.maximize();
-  return { ok: true, maximized: win.isMaximized() };
+handle('app:takeOpenTargets',async ctx=>{ctx.ready=true;return ctx.openTargets.splice(0);});
+handle('app:resolveOpenTarget',async (ctx, file)=>({ok:true,...await resolveOpenTarget(file)}));
+handle('window:minimize', async (ctx) => { ctx.win?.minimize(); return { ok: true }; });
+handle('window:toggleMaximize', async (ctx) => {
+  if (!ctx.win) return { ok: false };
+  if (ctx.win.isMaximized()) ctx.win.unmaximize();
+  else ctx.win.maximize();
+  return { ok: true, maximized: ctx.win.isMaximized() };
 });
-handle('window:close', async () => { win?.close(); return { ok: true }; });
-handle('window:isMaximized', async () => ({ maximized: !!win?.isMaximized() }));
-handle('app:openExternal', async (url) => {
+handle('window:close', async (ctx) => { ctx.win?.close(); return { ok: true }; });
+handle('window:isMaximized', async (ctx) => ({ maximized: !!ctx.win?.isMaximized() }));
+handle('app:openExternal', async (ctx, url) => {
   if (!/^(https?:|mailto:)/i.test(url)) return { ok: false, error: 'unsupported url' };
   await shell.openExternal(url);
   return { ok: true };
 });
-handle('app:showItemInFolder', async (p) => { if (p) shell.showItemInFolder(p); return { ok: true }; });
-handle('app:openPath', async (p) => {
+handle('app:showItemInFolder', async (ctx, p) => { if (p) shell.showItemInFolder(p); return { ok: true }; });
+handle('app:openPath', async (ctx, p) => {
   if (!p) return { ok: false, error: '未指定路径' };
   const err = await shell.openPath(p);
   return err ? { ok: false, error: err } : { ok: true };
 });
-handle('window:setZoom', async (factor) => {
+handle('window:setZoom', async (ctx, factor) => {
   const f = Math.max(0.75, Math.min(1.5, Number(factor) || 1));
-  try { win?.webContents.setZoomFactor(f); } catch {}
+  try { ctx.win?.webContents.setZoomFactor(f); } catch {}
   return { ok: true, factor: f };
 });
 
-handle('app:captureNow', async (outPath) => {
-  if (!win) return { ok: false };
-  const image = await win.webContents.capturePage();
+handle('app:captureNow', async (ctx, outPath) => {
+  if (!ctx.win) return { ok: false };
+  const image = await ctx.win.webContents.capturePage();
   const target = path.isAbsolute(outPath || '') ? outPath : path.join(DIST, '..', outPath || '.capture/shot.png');
   await fsp.mkdir(path.dirname(target), { recursive: true });
   await fsp.writeFile(target, image.toPNG());
@@ -678,9 +826,9 @@ handle('app:captureNow', async (outPath) => {
 });
 
 // ------------------------------------------------------------------- settings
-handle('settings:get', async () => store.all());
-handle('settings:set', async (patchOrKey, value) => {
-  store.set(patchOrKey, value);
+handle('settings:get', async (ctx) => ctx.store.all());
+handle('settings:set', async (ctx, patchOrKey, value) => {
+  ctx.store.set(patchOrKey, value);
   broadcastSettings();
   const touchesKey = (prefix) => {
     if (typeof patchOrKey === 'string') return patchOrKey === prefix || patchOrKey.startsWith(prefix + '.');
@@ -699,27 +847,27 @@ handle('settings:set', async (patchOrKey, value) => {
   ) {
     tex.refreshEnv();
   }
-  return store.all();
+  return ctx.store.all();
 });
-handle('settings:reset', async (section) => {
-  store.reset(section);
+handle('settings:reset', async (ctx, section) => {
+  ctx.store.reset(section);
   broadcastSettings();
   if (!section || section === 'tex' || section === 'build') tex.detect();
-  return store.all();
+  return ctx.store.all();
 });
 handle('settings:defaults', async () => require('./lib/store').DEFAULT_SETTINGS);
-handle('theme:native', async (shouldUseDark) => {
+handle('theme:native', async (ctx, shouldUseDark) => {
   nativeTheme.themeSource = shouldUseDark ? 'dark' : 'light';
   return { ok: true };
 });
 
 // --------------------------------------------------------------------- dialog
-handle('dialog:openFolder', async () => {
-  const res = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: '打开项目文件夹' });
+handle('dialog:openFolder', async (ctx) => {
+  const res = await dialog.showOpenDialog(ctx.win, { properties: ['openDirectory'], title: '打开项目文件夹' });
   return { ok: !res.canceled, path: res.filePaths[0] || '' };
 });
-handle('dialog:openFiles', async (opts = {}) => {
-  const res = await dialog.showOpenDialog(win, {
+handle('dialog:openFiles', async (ctx, opts = {}) => {
+  const res = await dialog.showOpenDialog(ctx.win, {
     properties: opts.multiple ? ['openFile', 'multiSelections'] : ['openFile'],
     filters: opts.filters || [
       { name: 'LaTeX', extensions: ['tex', 'ltx', 'sty', 'cls', 'bib'] },
@@ -729,16 +877,16 @@ handle('dialog:openFiles', async (opts = {}) => {
   });
   return { ok: !res.canceled, paths: res.filePaths };
 });
-handle('dialog:saveFile', async (opts = {}) => {
-  const res = await dialog.showSaveDialog(win, {
+handle('dialog:saveFile', async (ctx, opts = {}) => {
+  const res = await dialog.showSaveDialog(ctx.win, {
     title: opts.title || '保存文件',
     defaultPath: opts.defaultPath || undefined,
     filters: opts.filters || [{ name: '所有文件', extensions: ['*'] }]
   });
   return { ok: !res.canceled, path: res.filePath || '' };
 });
-handle('dialog:message', async (opts = {}) => {
-  const res = await dialog.showMessageBox(win, {
+handle('dialog:message', async (ctx, opts = {}) => {
+  const res = await dialog.showMessageBox(ctx.win, {
     type: opts.type || 'info',
     title: opts.title || 'TeXora',
     message: opts.message || '',
@@ -752,71 +900,97 @@ handle('dialog:message', async (opts = {}) => {
 });
 
 // -------------------------------------------------------------------- project
-handle('project:open', async (target) => {
+async function pickProjectFolder(ctx) {
+  const options = { properties: ['openDirectory'], title: '打开 LaTeX 项目文件夹' };
+  const parent = ctx?.win && !ctx.win.isDestroyed() ? [ctx.win] : [];
+  const res = await dialog.showOpenDialog(...parent, options);
+  return res.canceled ? '' : res.filePaths[0] || '';
+}
+
+/** Open a project in a window of its own, asking for the folder when none is given. */
+async function pickProjectWindow(ctx, target = '') {
+  try {
+    const root = target || await pickProjectFolder(ctx);
+    if (!root) return { ok: false, canceled: true };
+    await openWindow({ root });
+    return { ok: true };
+  } catch (err) {
+    if (!ctx) dialog.showErrorBox('打开项目失败', err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
+handle('window:new', async () => { await openWindow(); return { ok: true }; });
+handle('window:openProject', async (ctx, target) => pickProjectWindow(ctx, String(target || '')));
+handle('project:focusOther', async (ctx, target) => {
+  const owner = target ? findOwner(contexts, target, ctx) : null;
+  if (owner) activateWindow(owner);
+  return { ok: true, focused: Boolean(owner) };
+});
+handle('project:open', async (ctx, target) => {
   let root = target;
   if (!root || !fs.existsSync(root)) {
-    const res = await dialog.showOpenDialog(win, { properties: ['openDirectory'], title: '打开 LaTeX 项目文件夹' });
-    if (res.canceled) return { ok: false, canceled: true };
-    root = res.filePaths[0];
+    root = await pickProjectFolder(ctx);
+    if (!root) return { ok: false, canceled: true };
   }
-  compiler.stop();
-  compiler.lastResult = null;
-  agentSession.stop();
-  const info = await project.open(root);
+  const owner = findOwner(contexts, root, ctx);
+  if (owner) {
+    activateWindow(owner);
+    return { ok: false, canceled: true, focusedOther: true };
+  }
+  const info = await openProjectIn(ctx, root);
   if (info.cancelled) return { ok: false, canceled: true };
-  history.setRoot(project.root, store.get('files.historyMaxDays', 14));
-  git = new GitService(project);
-  send('project:changed', { ...info, reason: 'open' });
+  ctx.send('project:changed', { ...info, reason: 'open' });
   return { ok: true, ...info };
 });
-handle('project:info', async () => ({ ok: true, ...project.info() }));
-handle('project:removeRecent', async (root) => ({ ok: true, recent: project.removeRecent(String(root || '')) }));
-handle('project:close', async () => {
-  compiler.stop();
-  compiler.lastResult = null;
-  agentSession.stop();
-  project.close();
-  send('project:changed', { root: '', reason: 'close', recent: project.recent() });
+handle('project:info', async (ctx) => ({ ok: true, ...ctx.project.info() }));
+handle('project:removeRecent', async (ctx, root) => ({ ok: true, recent: ctx.project.removeRecent(String(root || '')) }));
+handle('project:close', async (ctx) => {
+  ctx.compiler.stop();
+  ctx.compiler.lastResult = null;
+  ctx.agentSession.stop();
+  ctx.project.close();
+  ctx.send('project:changed', { root: '', reason: 'close', recent: ctx.project.recent() });
   return { ok: true };
 });
-handle('project:tree', async (opts = {}) => ({ ok: true, tree: await project.tree(undefined, 0, opts), info: project.info() }));
-handle('project:assets', async () => ({ ok: true, ...(await project.assets()) }));
-handle('project:setRootFile', async (file) => {
-  compiler.stop();compiler.lastResult=null;
-  project.rootFile = file;
-  if (project.root) {
-    store.set('project.rootFiles.' + projectRootKey(project.root), file);
+handle('project:tree', async (ctx, opts = {}) => ({ ok: true, tree: await ctx.project.tree(undefined, 0, opts), info: ctx.project.info() }));
+handle('project:assets', async (ctx) => ({ ok: true, ...(await ctx.project.assets()) }));
+handle('project:setRootFile', async (ctx, file) => {
+  ctx.compiler.stop();ctx.compiler.lastResult=null;
+  ctx.project.rootFile = file;
+  if (ctx.project.root) {
+    store.set('project.rootFiles.' + projectRootKey(ctx.project.root), file);
   }
   return { ok: true, rootFile: file };
 });
-handle('project:refreshRoot', async () => {
-  project.rootFile = await project.detectRootFile();
-  return { ok: true, rootFile: project.rootFile };
+handle('project:refreshRoot', async (ctx) => {
+  ctx.project.rootFile = await ctx.project.detectRootFile();
+  return { ok: true, rootFile: ctx.project.rootFile };
 });
 
 // ------------------------------------------------------------------- file ops
-handle('fs:read', async (file, opts) => {
+handle('fs:read', async (ctx, file, opts) => {
   if (typeof file === 'string' && file.startsWith('overleaf://')) {
-    return await overleafLive.readDocText(file);
+    return await ctx.overleafLive.readDocText(file);
   }
-  return { ok: true, ...(await project.read(file, opts)) };
+  return { ok: true, ...(await ctx.project.read(file, opts)) };
 });
-handle('pdf:open',async file=>{
+handle('pdf:open',async (ctx, file)=>{
   if(!/\.pdf$/i.test(file))throw Error('请选择 PDF 文件');
   const stat=await fsp.stat(file);if(!stat.isFile())throw Error('PDF 文件不存在');
   let syncable=false;
-  const last=compiler.lastResult,trace=last?.synctexPdf||last?.pdf;
+  const last=ctx.compiler.lastResult,trace=last?.synctexPdf||last?.pdf;
   if((last?.ok||last?.partialOk)&&trace&&(fs.existsSync(trace.replace(/\.pdf$/i,'.synctex.gz'))||fs.existsSync(trace.replace(/\.pdf$/i,'.synctex')))){
     const hash=bytes=>require('node:crypto').createHash('sha256').update(bytes).digest('hex');
     try{syncable=hash(await fsp.readFile(file))===hash(await fsp.readFile(trace));}catch{}
   }
   return {ok:true,pdf:path.resolve(file),at:stat.mtimeMs,size:stat.size,syncable};
 });
-handle('fs:write', async (file, text, opts) => {
-  const res = await project.write(file, text, opts);
+handle('fs:write', async (ctx, file, text, opts) => {
+  const res = await ctx.project.write(file, text, opts);
   return { ok: true, ...res };
 });
-handle('fs:stat', async (file) => {
+handle('fs:stat', async (ctx, file) => {
   try {
     const st = await fsp.stat(file);
     return { ok: true, size: st.size, mtime: st.mtimeMs, dir: st.isDirectory() };
@@ -824,11 +998,11 @@ handle('fs:stat', async (file) => {
     return { ok: false, error: err.message };
   }
 });
-handle('fs:createFile', async (dir, name, content) => ({ ok: true, path: await project.createFile(dir, name, content) }));
-handle('fs:createDir', async (dir, name) => ({ ok: true, path: await project.createDir(dir, name) }));
-handle('fs:rename', async (from, to) => ({ ok: true, path: await project.rename(from, to) }));
-handle('fs:delete', async (target) => {
-  const res = await dialog.showMessageBox(win, {
+handle('fs:createFile', async (ctx, dir, name, content) => ({ ok: true, path: await ctx.project.createFile(dir, name, content) }));
+handle('fs:createDir', async (ctx, dir, name) => ({ ok: true, path: await ctx.project.createDir(dir, name) }));
+handle('fs:rename', async (ctx, from, to) => ({ ok: true, path: await ctx.project.rename(from, to) }));
+handle('fs:delete', async (ctx, target) => {
+  const res = await dialog.showMessageBox(ctx.win, {
     type: 'warning',
     title: '删除确认',
     message: `确定删除 ${path.basename(target)} 吗？`,
@@ -839,64 +1013,64 @@ handle('fs:delete', async (target) => {
     noLink: true
   });
   if (res.response !== 0) return { ok: false, canceled: true };
-  await project.remove(target);
+  await ctx.project.remove(target);
   return { ok: true };
 });
-handle('fs:saveImage', async (dir, filename, base64) => ({ ok: true, ...(await project.saveImage(dir, filename, base64)) }));
-handle('fs:readBinary', async (file) => {
+handle('fs:saveImage', async (ctx, dir, filename, base64) => ({ ok: true, ...(await ctx.project.saveImage(dir, filename, base64)) }));
+handle('fs:readBinary', async (ctx, file) => {
   const buf = await fsp.readFile(file);
   return { ok: true, base64: buf.toString('base64'), size: buf.length };
 });
-handle('fs:moveInto', async (file, dir) => {
-  const dest = await project.moveInto(file, dir);
+handle('fs:moveInto', async (ctx, file, dir) => {
+  const dest = await ctx.project.moveInto(file, dir);
   return { ok: true, path: dest };
 });
 
 // ------------------------------------------------------------------ clipboard
-handle('clipboard:readImage', async () => {
+handle('clipboard:readImage', async (ctx) => {
   const img = clipboard.readImage();
   if (!img || img.isEmpty()) return { ok: false, empty: true };
   const size = img.getSize();
   return { ok: true, dataUrl: img.toDataURL(), size };
 });
-handle('clipboard:writeText', async (text) => { clipboard.writeText(String(text ?? '')); return { ok: true }; });
+handle('clipboard:writeText', async (ctx, text) => { clipboard.writeText(String(text ?? '')); return { ok: true }; });
 handle('clipboard:readText', async () => ({ ok: true, text: clipboard.readText() }));
 
 // ---------------------------------------------------------------------- build
-handle('build:run', async (opts = {}) => compiler.build(opts));
-handle('build:stop', async () => { compiler.stop(); return { ok: true }; });
-handle('build:clean', async (all = false) => compiler.clean(!!all));
-handle('build:cleanPlan',async all=>compiler.cleanPlan(!!all));
-handle('build:last', async () => compiler.lastResult || { ok: false });
-handle('build:existing', async () => compiler.loadExisting());
-handle('build:state', async () => ({ running: compiler.running }));
-handle('build:trustShellEscape', async (root) => {
-  const target = root || project.root;
+handle('build:run', async (ctx, opts = {}) => ctx.compiler.build(opts));
+handle('build:stop', async (ctx) => { ctx.compiler.stop(); return { ok: true }; });
+handle('build:clean', async (ctx, all = false) => ctx.compiler.clean(!!all));
+handle('build:cleanPlan',async (ctx, all)=>ctx.compiler.cleanPlan(!!all));
+handle('build:last', async (ctx) => ctx.compiler.lastResult || { ok: false });
+handle('build:existing', async (ctx) => ctx.compiler.loadExisting());
+handle('build:state', async (ctx) => ({ running: ctx.compiler.running }));
+handle('build:trustShellEscape', async (ctx, root) => {
+  const target = root || ctx.project.root;
   if (!target) return { ok: false, error: '尚未打开项目' };
-  trustShellEscape(store, target);
+  trustShellEscape(ctx.store, target);
   return { ok: true, root: target };
 });
 
 // --------------------------------------------------------------------- TeX env
 handle('tex:info', async () => ({ ok: true, ...tex.info() }));
-handle('tex:refresh', async () => {
+handle('tex:refresh', async (ctx) => {
   tex.detect();
   const v = await tex.version();
   if (v) { tex.cache.version = v; tex._writeCache(); }
   return { ok: true, ...tex.info() };
 });
-handle('tex:packages', async (query, limit) => ({ ok: true, ...(await tex.searchPackages(query || '', limit || 200)) }));
-handle('tex:fonts', async (force) => ({ ok: true, fonts: await tex.fonts(!!force) }));
-handle('tex:installPackage', async (name) => ({ ok: true, ...(await tex.installPackage(name)) }));
-handle('tex:codeStatus', async options => codeTools.status(options));
-handle('tex:prepareCode', async options => codeTools.prepare(options));
+handle('tex:packages', async (ctx, query, limit) => ({ ok: true, ...(await tex.searchPackages(query || '', limit || 200)) }));
+handle('tex:fonts', async (ctx, force) => ({ ok: true, fonts: await tex.fonts(!!force) }));
+handle('tex:installPackage', async (ctx, name) => ({ ok: true, ...(await tex.installPackage(name)) }));
+handle('tex:codeStatus', async (ctx, options) => ctx.codeTools.status(options));
+handle('tex:prepareCode', async (ctx, options) => ctx.codeTools.prepare(options));
 handle('tex:styFiles', async () => ({ ok: true, files: await tex.styFiles() }));
 
-handle('tex:envDefs', async (payload = {}) => {
+handle('tex:envDefs', async (ctx, payload = {}) => {
   const exe = tex.get('kpsewhich');
   const { run } = require('./lib/run');
-  const root = project.root || '';
-  const rootDir = project.rootFile ? path.dirname(project.rootFile) : root;
+  const root = ctx.project.root || '';
+  const rootDir = ctx.project.rootFile ? path.dirname(ctx.project.rootFile) : root;
   const targets = [];
   if (payload.cls) {
     const clsName = String(payload.cls).trim();
@@ -933,12 +1107,12 @@ handle('tex:envDefs', async (payload = {}) => {
   if (!exe && !Object.keys(defs).length) return { ok: false, defs: {}, error: '未检测到 kpsewhich' };
   return { ok: true, defs };
 });
-handle('tex:synctexForward', async (file, line, column) => compiler.synctexForward(file, line, column));
-handle('tex:synctexInverse', async (page, x, y) => compiler.synctexInverse(page, x, y));
-handle('tex:snippet', async (payload) => compiler.snippet(payload));
-handle('tex:lint', async (file) => compiler.lint(file));
-handle('tex:latexdiff', async (a, b, outName) => compiler.latexdiff(a, b, outName));
-handle('tex:kpsewhich', async (name) => {
+handle('tex:synctexForward', async (ctx, file, line, column) => ctx.compiler.synctexForward(file, line, column));
+handle('tex:synctexInverse', async (ctx, page, x, y) => ctx.compiler.synctexInverse(page, x, y));
+handle('tex:snippet', async (ctx, payload) => ctx.compiler.snippet(payload));
+handle('tex:lint', async (ctx, file) => ctx.compiler.lint(file));
+handle('tex:latexdiff', async (ctx, a, b, outName) => ctx.compiler.latexdiff(a, b, outName));
+handle('tex:kpsewhich', async (ctx, name) => {
   if (!tex.get('kpsewhich')) return { ok: false, error: 'kpsewhich 不可用' };
   const { capture: cap } = require('./lib/run');
   const out = await cap(tex.get('kpsewhich'), [name], { env: tex.env, timeout: 20000 });
@@ -946,7 +1120,7 @@ handle('tex:kpsewhich', async (name) => {
 });
 
 // ------------------------------------------------------------- DOI / arXiv
-handle('lookup:doi', async (rawId) => {
+handle('lookup:doi', async (ctx, rawId) => {
   const id = String(rawId || '').trim().replace(/^https?:\/\/(dx\.)?doi\.org\//i, '');
   if (!id) return { ok: false, error: '请输入 DOI 或 arXiv ID' };
   const escapeBib = (s) => String(s || '').replace(/[{}]/g, '').replace(/\s+/g, ' ').trim();
@@ -1008,46 +1182,45 @@ handle('lookup:doi', async (rawId) => {
 });
 
 // -------------------------------------------------------------------- search
-handle('search:project', async (options) => searchProject(project.root, options || {}));
-handle('search:replace', async (options) => replaceProject(project.root, options || {}));
+handle('search:project', async (ctx, options) => searchProject(ctx.project.root, options || {}));
+handle('search:replace', async (ctx, options) => replaceProject(ctx.project.root, options || {}));
 
 // ------------------------------------------------------------------- history
-handle('history:list', async (file) => ({ ok: true, items: history.list(file) }));
-handle('history:read', async (id) => history.read(id));
-handle('history:restore', async (id) => history.restore(id));
-handle('history:snapshot', async (file, content, reason) => {
-  const id = history.snapshot(file, content, reason || 'manual');
+handle('history:list', async (ctx, file) => ({ ok: true, items: ctx.history.list(file) }));
+handle('history:read', async (ctx, id) => ctx.history.read(id));
+handle('history:restore', async (ctx, id) => ctx.history.restore(id));
+handle('history:snapshot', async (ctx, file, content, reason) => {
+  const id = ctx.history.snapshot(file, content, reason || 'manual');
   return { ok: !!id, id };
 });
 
 // ------------------------------------------------------------------------ AI
 handle('ai:providers', async () => ({ ok: true, providers: ai.providers() }));
-handle('ai:chat', async (payload) => ai.chat(payload));
-handle('ai:cancel', async (id) => ai.cancel(id));
-handle('ai:historyList', async (root) => ({ ok: true, records: aiHistory.list(root) }));
-handle('ai:historySave', async (record) => aiHistory.save(record));
-handle('ai:test', async (payload) => ai.test(payload));
+handle('ai:chat', async (ctx, payload) => ai.chat(payload));
+handle('ai:cancel', async (ctx, id) => ai.cancel(id));
+handle('ai:historyList', async (ctx, root) => ({ ok: true, records: aiHistory.list(root) }));
+handle('ai:historySave', async (ctx, record) => aiHistory.save(record));
+handle('ai:test', async (ctx, payload) => ai.test(payload));
 handle('ai:skills', async () => ({ ok: true, skills: await ai.listSkills() }));
-handle('ai:skillAdd', async (filePath) => ai.addSkill(filePath));
-handle('ai:skillRemove', async (id) => ai.removeSkill(id));
-handle('ai:skillToggle', async (id, enabled) => ai.toggleSkill(id, enabled));
-handle('ai:skillRead', async (id) => ai.readSkill(id));
-handle('ai:skillSave', async (id, content) => ai.saveSkillContent(id, content));
+handle('ai:skillAdd', async (ctx, filePath) => ai.addSkill(filePath));
+handle('ai:skillRemove', async (ctx, id) => ai.removeSkill(id));
+handle('ai:skillToggle', async (ctx, id, enabled) => ai.toggleSkill(id, enabled));
+handle('ai:skillRead', async (ctx, id) => ai.readSkill(id));
+handle('ai:skillSave', async (ctx, id, content) => ai.saveSkillContent(id, content));
 
 // ----------------------------------------------------------------------- git
-handle('git:status', async () => git.status());
-handle('git:log', async (limit) => git.log(limit));
-handle('git:diff', async (file, staged) => git.diff(file, staged));
-handle('git:stage', async (file) => git.stage(file));
-handle('git:commit', async (message, all) => git.commit(message, all));
-handle('git:pull', async () => git.pull());
-handle('git:push', async () => git.push());
-handle('git:branches', async () => git.branches());
-handle('git:checkout', async (branch) => git.checkout(branch));
-handle('git:init', async () => git.init());
+handle('git:status', async (ctx) => ctx.git.status());
+handle('git:log', async (ctx, limit) => ctx.git.log(limit));
+handle('git:diff', async (ctx, file, staged) => ctx.git.diff(file, staged));
+handle('git:stage', async (ctx, file) => ctx.git.stage(file));
+handle('git:commit', async (ctx, message, all) => ctx.git.commit(message, all));
+handle('git:pull', async (ctx) => ctx.git.pull());
+handle('git:push', async (ctx) => ctx.git.push());
+handle('git:branches', async (ctx) => ctx.git.branches());
+handle('git:checkout', async (ctx, branch) => ctx.git.checkout(branch));
+handle('git:init', async (ctx) => ctx.git.init());
 
-// fs watch → renderer
-project.on('changed', (payload) => send('fs:changed', payload));
+// settings change → every window
 store.on('change', () => {
   const language = store.get('general.language', 'zh-CN');
   const before = i18n.language;
@@ -1058,7 +1231,7 @@ store.on('change', () => {
 
 // ------------------------------------------------------------------- capture
 ipcMain.on('capture:done', () => {});
-async function runCapture() {
+async function runCapture(ctx) {
   if (!capture.enabled) return;
   setTimeout(async () => {
     try {
@@ -1066,7 +1239,7 @@ async function runCapture() {
         app.quit();
         return;
       }
-      const image = await win.webContents.capturePage();
+      const image = await ctx.win.webContents.capturePage();
       await fsp.mkdir(path.dirname(capture.out), { recursive: true });
       await fsp.writeFile(capture.out, image.toPNG());
       console.log('[capture] saved', capture.out, image.getSize());
@@ -1078,7 +1251,9 @@ async function runCapture() {
   }, capture.delay);
 }
 
-ipcMain.on('app:renderer-ready', () => {
-  win?._revealWindow?.();
-  if (capture.enabled) runCapture();
+ipcMain.on('app:renderer-ready', (event) => {
+  const ctx = contextOf(event.senderFrame);
+  if (!ctx) return;
+  ctx.win._revealWindow?.();
+  if (capture.enabled) runCapture(ctx);
 });

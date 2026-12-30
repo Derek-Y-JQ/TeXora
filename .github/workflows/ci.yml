@@ -16,6 +16,7 @@ jobs:
       - run: npm run test:electron
       - run: npm run build
       - run: npm run test:window
+      - run: npm run test:multi-window
       - run: npm run test:appearance
       - run: npm run test:editing
   macos:

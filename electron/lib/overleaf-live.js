@@ -394,9 +394,37 @@ function buildBridgeScript(token) {
  * Manages an active live Overleaf project session, its OT document clients,
  * and real-time file tree state.
  */
+// Several windows can hold a live project at once, while ipcMain handlers and webRequest
+// listeners are single slots: install them once and route by the calling bridge window.
+const liveBridges = new Map(); // webContentsId -> { token, onEvent }
+let bridgeIpcReady = false;
+const guardedRequests = new WeakSet();
+
+function registerBridge(ipcMain, webRequest, webContentsId, bridge) {
+  liveBridges.set(webContentsId, bridge);
+  if (!bridgeIpcReady) {
+    bridgeIpcReady = true;
+    ipcMain.handle('overleaf-bridge:handshake', (event) => liveBridges.get(event.sender.id)?.token || '');
+    ipcMain.on('overleaf-bridge:event', (event, msg) => {
+      const target = liveBridges.get(event.sender.id);
+      if (target && msg && msg.token === target.token) target.onEvent(msg.type, msg.payload);
+    });
+  }
+  // Block Overleaf's own web page inside a hidden bridge window from firing background
+  // auto-compiles that race with TeXora's cloud compile and trigger `too-recently-compiled`
+  // errors. Main-process session.fetch has no webContentsId.
+  if (webRequest?.onBeforeRequest && !guardedRequests.has(webRequest)) {
+    guardedRequests.add(webRequest);
+    webRequest.onBeforeRequest({ urls: [`${ORIGIN}/project/*/compile*`] }, (details, callback) => {
+      callback({ cancel: liveBridges.has(details.webContentsId) });
+    });
+  }
+}
+
 class OverleafLiveManager {
-  constructor({ session, emitToRenderer, bridgeFactory, cacheDir, mirrorDir, parseLog, localCompilerFactory, localCompilerOpts } = {}) {
+  constructor({ session, parentWindow, emitToRenderer, bridgeFactory, cacheDir, mirrorDir, parseLog, localCompilerFactory, localCompilerOpts } = {}) {
     this.session = session;
+    this.parentWindow = parentWindow || (() => session?.parent?.());
     this.emitToRenderer = emitToRenderer || (() => {});
     this.bridgeFactory = bridgeFactory || null;
     this.cacheDir = cacheDir || '';
@@ -543,7 +571,7 @@ class OverleafLiveManager {
     const { BrowserWindow, ipcMain } = require('electron');
     const preloadPath = path.join(__dirname, 'overleaf-bridge-preload.js');
     const win = new BrowserWindow({
-      parent: this.session.parent?.() || undefined,
+      parent: this.parentWindow() || undefined,
       width: 900,
       height: 700,
       show: false,
@@ -559,40 +587,11 @@ class OverleafLiveManager {
     });
 
     const webContentsId = win.webContents.id;
-    const onHandshake = (event) => {
-      if (event.sender.id !== webContentsId) return '';
-      return token;
-    };
-    const onEvent = (event, msg) => {
-      if (event.sender.id !== webContentsId) return;
-      if (!msg || msg.token !== token) return;
-      this.handleBridgeEvent(msg.type, msg.payload);
-    };
-
-    // Block Overleaf's own web page inside the hidden bridge window from firing
-    // background auto-compiles that race with TeXora's cloud compile and trigger
-    // `too-recently-compiled` errors. Main-process session.fetch has no webContentsId.
-    const webRequest = this.session?.session?.webRequest;
-    const filter = { urls: [`${ORIGIN}/project/*/compile*`] };
-    if (webRequest?.onBeforeRequest) {
-      webRequest.onBeforeRequest(filter, (details, callback) => {
-        if (details.webContentsId === webContentsId) return callback({ cancel: true });
-        return callback({ cancel: false });
-      });
-    }
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      try { webRequest?.onBeforeRequest?.(filter, null); } catch {}
-      try { ipcMain.removeHandler('overleaf-bridge:handshake'); } catch {}
-      try { ipcMain.removeListener('overleaf-bridge:event', onEvent); } catch {}
-    };
-
-    try { ipcMain.removeHandler('overleaf-bridge:handshake'); } catch {}
-    ipcMain.handle('overleaf-bridge:handshake', onHandshake);
-    ipcMain.on('overleaf-bridge:event', onEvent);
+    registerBridge(ipcMain, this.session?.session?.webRequest, webContentsId, {
+      token,
+      onEvent: (type, payload) => this.handleBridgeEvent(type, payload)
+    });
+    const cleanup = () => { liveBridges.delete(webContentsId); };
 
     win.on('closed', () => {
       cleanup();

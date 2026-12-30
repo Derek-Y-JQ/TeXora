@@ -20,6 +20,7 @@
     "test:electron": "node scripts/test-electron.cjs",
     "test:ui": "node tests/run-ui-preview.mjs",
     "test:window": "node scripts/test-window.cjs",
+    "test:multi-window": "node scripts/test-window.cjs tests/electron-multi-window.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
     "test:editing": "node scripts/test-appearance.cjs tests/ui-202.mjs",
     "dist:mac": "npm run build && electron-builder --mac --publish never"
