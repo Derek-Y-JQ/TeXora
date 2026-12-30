@@ -245,14 +245,39 @@ class Store extends EventEmitter {
     // Persist migrations only after the OS credential service is ready.
   }
 
+  /**
+   * Never throws: a key that cannot be unlocked must not keep the app from starting.
+   * `credentialIssue` tells the UI what happened:
+   *   'locked'  - a stored key could not be decrypted; its ciphertext stays on disk until replaced.
+   *   'session' - a readable key cannot be stored safely, so it only lasts for this run.
+   */
   enableEncryption(storage) {
     this.secureStorage = storage;
+    this.credentialIssue = '';
     const encrypted = this.data.ai?.apiKeyEncrypted;
     if (encrypted) {
-      if (!storage.isEncryptionAvailable()) throw new Error('OS credential encryption is unavailable');
-      this.data.ai.apiKey = storage.decryptString(Buffer.from(encrypted, 'base64'));
+      try {
+        if (!storage.isEncryptionAvailable()) throw new Error('OS credential encryption is unavailable');
+        this.data.ai.apiKey = storage.decryptString(Buffer.from(encrypted, 'base64'));
+      } catch (err) {
+        console.warn('[store] API key locked:', err.message);
+        this.data.ai.apiKey = '';
+        this.lockedKey = encrypted;
+        this.credentialIssue = 'locked';
+      }
     }
-    this._save();
+    const key = this.data.ai?.apiKey;
+    if (key && !this._canEncrypt()) {
+      this.sessionKey = key;
+      // Ciphertext that is already on disk is kept, so the key is only session-bound without one.
+      if (encrypted) this.lockedKey = encrypted;
+      else this.credentialIssue = 'session';
+    }
+    try { this._save(); } catch (err) { console.warn('[store] save failed:', err.message); }
+  }
+
+  _canEncrypt() {
+    return Boolean(this.secureStorage?.isEncryptionAvailable()) && this.secureStorage.getSelectedStorageBackend?.() !== 'basic_text';
   }
 
   _save() {
@@ -260,8 +285,10 @@ class Store extends EventEmitter {
     const disk = structuredClone(this.data);
     const key = disk.ai?.apiKey || '';
     delete disk.ai.apiKey;
-    if (key) {
-      if (!this.secureStorage?.isEncryptionAvailable() || this.secureStorage.getSelectedStorageBackend?.() === 'basic_text') {
+    if (this.lockedKey && (!key || key === this.sessionKey)) {
+      disk.ai.apiKeyEncrypted = this.lockedKey;
+    } else if (key && key !== this.sessionKey) {
+      if (!this._canEncrypt()) {
         throw new Error('Cannot persist API key: OS credential encryption is unavailable');
       }
       disk.ai.apiKeyEncrypted = this.secureStorage.encryptString(key).toString('base64');
@@ -296,6 +323,13 @@ class Store extends EventEmitter {
 
   set(patchOrKey, value) {
     const before = structuredClone(this.data);
+    // Entering or clearing the key replaces one that could not be unlocked.
+    if (patchOrKey === 'ai.apiKey' && this.lockedKey && value !== this.sessionKey) {
+      const { lockedKey, credentialIssue } = this;
+      this.lockedKey = '';
+      this.credentialIssue = '';
+      try { return this.set(patchOrKey, value); } catch (err) { Object.assign(this, { lockedKey, credentialIssue }); throw err; }
+    }
     if (typeof patchOrKey === 'string') {
       const parts = patchOrKey.split('.');
       let cur = this.data;

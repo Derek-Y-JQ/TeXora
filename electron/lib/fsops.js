@@ -375,12 +375,12 @@ class ProjectService extends EventEmitter {
     return candidates[0]?.file || '';
   }
 
-  startWatch() {
+  startWatch(retries = 0) {
     this.stopWatch();
     if (!this.root) return;
     this._pendingFiles = new Set();
     try {
-      this.watcher = fs.watch(this.root, { recursive: true, persistent: false }, (_ev, filename) => {
+      const watcher = this.watcher = fs.watch(this.root, { recursive: true, persistent: false }, (_ev, filename) => {
         if (!filename) return;
         const name = String(filename);
         if (/(^|[\\/])(\.git|node_modules|\.latex_cache|\.build|dist|release)([\\/]|$)|\.texora-tmp-/.test(name)) return;
@@ -393,12 +393,22 @@ class ProjectService extends EventEmitter {
           this.emit('changed', { file: files[files.length - 1], files });
         }, 260);
       });
+      // Without a listener an unplugged drive or a deleted folder would crash the main process.
+      watcher.on('error', (err) => {
+        console.warn('[fs] watch failed', err.message);
+        if (this.watcher !== watcher) return;
+        this.stopWatch();
+        if (retries >= 5) return;
+        this._watchRetry = setTimeout(() => this.startWatch(retries + 1), 2000 * 2 ** retries);
+        this._watchRetry.unref?.();
+      });
     } catch (err) {
       console.warn('[fs] watch failed', err.message);
     }
   }
 
   stopWatch() {
+    clearTimeout(this._watchRetry);
     clearTimeout(this._pending);
     this._pending = null;
     this._pendingFiles?.clear();
@@ -464,6 +474,8 @@ class ProjectService extends EventEmitter {
 
   async read(file, opts = {}) {
     const full = path.isAbsolute(file) ? file : this.safePath(file);
+    // Taken before reading: a write in between then shows up as a later change.
+    const mtime = (await fsp.stat(full)).mtimeMs;
     const buf = await fsp.readFile(full);
     if (isBinaryBuffer(buf, full) && !isTextFile(full)) return { binary: true, size: buf.length, path: full };
     const decoded = detectAndDecode(buf, {
@@ -479,7 +491,7 @@ class ProjectService extends EventEmitter {
     return {
       text: decoded.text,
       path: full,
-      mtime: (await fsp.stat(full)).mtimeMs,
+      mtime,
       encoding: decoded.encoding,
       bom: decoded.bom,
       eol: decoded.eol,
@@ -487,6 +499,10 @@ class ProjectService extends EventEmitter {
     };
   }
 
+  /**
+   * With `opts.expectedMtime`, a file that changed on disk since then is left alone and
+   * `{ conflict: true, disk }` is returned. A file that no longer exists is written again.
+   */
   async write(file, text, opts = {}) {
     const full = path.isAbsolute(file) ? file : this.safePath(file);
     const key = normFileKey(full);
@@ -513,6 +529,13 @@ class ProjectService extends EventEmitter {
     const tmp = path.join(parentDir, `.${path.basename(full)}.texora-tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
     try {
       await fsp.writeFile(tmp, encoded.buffer, existingMode ? { mode: existingMode } : undefined);
+      if (Number.isFinite(opts?.expectedMtime)) {
+        const current = await fsp.stat(full).catch(() => null);
+        if (current && current.mtimeMs !== opts.expectedMtime) {
+          await fsp.rm(tmp, { force: true }).catch(() => {});
+          return { conflict: true, disk: await this.read(full) };
+        }
+      }
       await replaceFile(tmp, full);
     } catch (err) {
       await fsp.rm(tmp, { force: true }).catch(() => {});

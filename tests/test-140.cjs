@@ -36,7 +36,7 @@ const {ProjectService} = require('../electron/lib/fsops');
   const doc={model:{getValue:()=>value},dirty:true};let value='first',writeCount=0,release;
   const messages=[];const ctx={state:{docs:new Map([['main.tex',doc]]),settings:{files:{historyEnabled:false},build:{}},build:{}},cmd:()=>{}};
   const api={fs:{write:async(_p,text)=>{writeCount++;if(writeCount===1)await new Promise(r=>release=r);return {ok:true,mtime:1};}}};
-  const sandbox={ctx,api,toast:m=>messages.push(m),renderTabs:()=>{},setBuildStatus:()=>{}};
+  const sandbox={ctx,api,externalConflicts:new Map(),renderExternalConflictBanner:()=>{},toast:m=>messages.push(m),renderTabs:()=>{},setBuildStatus:()=>{}};
   vm.createContext(sandbox);vm.runInContext(functions,sandbox);
   const first=sandbox.saveDocument('main.tex');
   await new Promise(r=>setImmediate(r));value='second';release();await first;

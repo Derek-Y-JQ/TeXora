@@ -152,6 +152,13 @@ function currentContext() {
   return [...contexts].at(-1) || null;
 }
 
+/** Preview PDFs a window may still read. A command-line build must not judge that for a running app. */
+const livePdfs = cliBuild ? null : () => [...contexts].flatMap((ctx) => [
+  ctx.lastPopoutPdf?.file,
+  ctx.compiler.lastResult?.previewPdf,
+  ctx.overleafLive._mirrorCompiler?.lastResult?.previewPdf
+]).filter(Boolean);
+
 function createContext({ primary = false } = {}) {
   const ctx = { primary, win: null, pdfPopoutWin: null, lastPopoutPdf: null, ready: false, revealed: false, claim: '', initialFile: '', openTargets: [] };
   const send = ctx.send = (channel, payload) => {
@@ -164,7 +171,7 @@ function createContext({ primary = false } = {}) {
   if (cliBuild) ctx.project.pushRecent = () => {};
   ctx.history = new History('', path.join(USER_DATA, 'history'));
   ctx.git = new GitService(ctx.project);
-  ctx.compiler = new Compiler({ store: ctx.store, project: ctx.project, tex, history: ctx.history, send, fallbackCacheRoot: USER_DATA });
+  ctx.compiler = new Compiler({ store: ctx.store, project: ctx.project, tex, history: ctx.history, send, fallbackCacheRoot: USER_DATA, livePdfs });
   ctx.agentSession = new AgentSession(send, USER_DATA, url => shell.openExternal(url));
   ctx.codeTools = new CodeTools({ tex, store: ctx.store, project: ctx.project, userData: USER_DATA });
   ctx.overleafLive = new OverleafLiveManager({
@@ -172,7 +179,7 @@ function createContext({ primary = false } = {}) {
     parentWindow: () => ctx.win,
     cacheDir: path.join(USER_DATA, 'overleaf', 'compile'),
     mirrorDir: path.join(USER_DATA, 'overleaf', 'mirror'),
-    localCompilerOpts: { store: ctx.store, tex, send, fallbackCacheRoot: USER_DATA },
+    localCompilerOpts: { store: ctx.store, tex, send, fallbackCacheRoot: USER_DATA, livePdfs },
     emitToRenderer: (event) => send('overleaf:liveEvent', event)
   });
   ctx.project.on('changed', (payload) => send('fs:changed', payload));
@@ -214,7 +221,7 @@ async function openProjectIn(ctx, root) {
     const info = await ctx.project.open(root);
     if (info.cancelled) return info;
     assignCacheNamespace(contexts, ctx, ctx.project.root);
-    ctx.history.setRoot(ctx.project.root, store.get('files.historyMaxDays', 14));
+    ctx.history.setRoot(ctx.project.root, store.get('files.historyMaxDays', 14), store.get('files.snapshotInterval', 8));
     ctx.git = new GitService(ctx.project);
     return info;
   } finally {
@@ -693,7 +700,8 @@ handle('overleaf:liveDisconnect',async (ctx)=>{await ctx.overleafLive.disconnect
 handle('overleaf:liveState',async ctx=>({ok:true,...ctx.overleafLive.state()}));
 handle('overleaf:liveJoinDoc',async (ctx, docIdOrPath)=>({ok:true,...await ctx.overleafLive.joinDoc(docIdOrPath)}));
 handle('overleaf:liveLeaveDoc',async (ctx, docIdOrPath)=>({ok:true,...await ctx.overleafLive.leaveDoc(docIdOrPath)}));
-handle('overleaf:liveApplyChanges',async (ctx, docIdOrPath,changes,finalText)=>({ok:true,...ctx.overleafLive.applyLocalChanges(docIdOrPath,changes,finalText)}));
+handle('overleaf:liveApplyChanges',async (ctx, docIdOrPath,changes,finalText,sync)=>({ok:true,...ctx.overleafLive.applyLocalChanges(docIdOrPath,changes,finalText,sync)}));
+handle('overleaf:liveResendOps',async (ctx, docId,seen)=>ctx.overleafLive.resendRemoteOps(docId,seen));
 handle('overleaf:liveCompile',async (ctx, opts)=>await ctx.overleafLive.compile(opts||{}));
 handle('overleaf:liveCompileLocal',async (ctx, opts)=>await ctx.overleafLive.compileLocal(opts||{}));
 handle('overleaf:liveSyncMirror',async (ctx, opts)=>await ctx.overleafLive.syncMirror(opts||{}));
@@ -782,6 +790,7 @@ handle('app:info', async (ctx) => ({
   initialFile: ctx.initialFile,
   secondary: !ctx.primary,
   settings: ctx.store.all(),
+  credentialIssue: ctx.primary ? store.credentialIssue : '',
   capture: { enabled: capture.enabled, view: capture.view, subview: capture.subview, theme: capture.theme }
 }));
 handle('app:ready', async (ctx) => {
@@ -988,6 +997,7 @@ handle('pdf:open',async (ctx, file)=>{
 });
 handle('fs:write', async (ctx, file, text, opts) => {
   const res = await ctx.project.write(file, text, opts);
+  if (res.conflict) return { ok: false, ...res, error: '文件已被外部程序修改，未写入' };
   return { ok: true, ...res };
 });
 handle('fs:stat', async (ctx, file) => {

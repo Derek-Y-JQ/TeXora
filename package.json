@@ -21,6 +21,7 @@
     "test:ui": "node tests/run-ui-preview.mjs",
     "test:window": "node scripts/test-window.cjs",
     "test:multi-window": "node scripts/test-window.cjs tests/electron-multi-window.cjs",
+    "test:data-safety": "node scripts/test-window.cjs tests/electron-data-safety.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
     "test:editing": "node scripts/test-appearance.cjs tests/ui-202.mjs",
     "test:packaged": "node scripts/test-packaged.cjs",
