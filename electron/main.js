@@ -690,10 +690,10 @@ handle('overleaf:liveConnect',async (ctx, id)=>{
   return {ok:true,...result};
 });
 handle('overleaf:liveDisconnect',async (ctx)=>{await ctx.overleafLive.disconnect();return {ok:true};});
-handle('overleaf:liveState',async ()=>({ok:true,...overleafLive.state()}));
+handle('overleaf:liveState',async ctx=>({ok:true,...ctx.overleafLive.state()}));
 handle('overleaf:liveJoinDoc',async (ctx, docIdOrPath)=>({ok:true,...await ctx.overleafLive.joinDoc(docIdOrPath)}));
 handle('overleaf:liveLeaveDoc',async (ctx, docIdOrPath)=>({ok:true,...await ctx.overleafLive.leaveDoc(docIdOrPath)}));
-handle('overleaf:liveApplyChanges',async (ctx, docIdOrPath,changes,finalText)=>({ok:true,...overleafLive.applyLocalChanges(docIdOrPath,changes,finalText)}));
+handle('overleaf:liveApplyChanges',async (ctx, docIdOrPath,changes,finalText)=>({ok:true,...ctx.overleafLive.applyLocalChanges(docIdOrPath,changes,finalText)}));
 handle('overleaf:liveCompile',async (ctx, opts)=>await ctx.overleafLive.compile(opts||{}));
 handle('overleaf:liveCompileLocal',async (ctx, opts)=>await ctx.overleafLive.compileLocal(opts||{}));
 handle('overleaf:liveSyncMirror',async (ctx, opts)=>await ctx.overleafLive.syncMirror(opts||{}));

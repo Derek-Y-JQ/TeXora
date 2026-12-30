@@ -142,6 +142,12 @@ const mkWindow = (base) => {
     assert.ok(cancelled(sender(1).sender.id));
   } finally { Module._load = load; }
 
+  // Per-window services exist only on a window context; a bare name in an IPC handler is a ReferenceError.
+  const mainJs = fs.readFileSync(path.join(__dirname, '../electron/main.js'), 'utf8');
+  const bare = /(?:\.\.\.|[^\w$.'"\/:-])(?:project|history|git|compiler|agentSession|codeTools|overleafLive|pdfPopoutWin|initialFile)(?=\??\.\w)/;
+  assert.ok(bare.test('({ok:true,...overleafLive.state()})') && !bare.test('...ctx.overleafLive.state()'));
+  mainJs.split('\n').forEach((line, i) => assert.ok(!bare.test(line), `electron/main.js:${i + 1} uses a per-window service without ctx: ${line.trim()}`));
+
   a.project.close(); b.project.close();
   console.log('PASS multi-window: per-window settings, project ownership, routing, cache isolation, parallel Overleaf bridges.');
 })().finally(() => fs.rmSync(tmp, { recursive: true, force: true })).catch((err) => { console.error(err); process.exitCode = 1; });

@@ -98,6 +98,10 @@ app.whenReady().then(async () => {
     assert.ok(done[0].every((p) => p.startsWith(A)) && done[1].every((p) => p.startsWith(B)), JSON.stringify(done));
   }
 
+  // Overleaf handlers reach this window's own connection.
+  assert.equal((await js(one, 'window.texora.overleaf.liveState()')).status, 'disconnected');
+  assert.doesNotMatch(String((await js(one, 'window.texora.overleaf.liveApplyChanges("x",[],"")')).error), /is not defined/);
+
   // A project that is already open is not opened twice, whichever way it is asked for.
   await js(two, `window.__texora.app.openProject(${JSON.stringify(A)})`);
   assert.equal(await rootOf(two), B);
