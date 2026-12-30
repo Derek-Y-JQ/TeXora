@@ -28,7 +28,7 @@
     "dist:mac": "npm run build && electron-builder --mac --publish never"
   },
   "devDependencies": {
-    "electron": "38.8.6",
+    "electron": "45.8.3",
     "electron-builder": "26.18.0",
     "katex": "0.19.1",
     "monaco-editor": "0.57.0",

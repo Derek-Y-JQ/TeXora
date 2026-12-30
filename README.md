@@ -37,7 +37,7 @@ Ask 保留上下文选择、OCR 和修改确认。打开项目，在 AI 侧栏�
 
 ## macOS 安装与构建
 
-支持 macOS 12 及以上。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。打开对应架构的 DMG，将 TeXora.app 拖入「应用程序」。签名类型见对应 Release。
+支持 macOS 13 及以上（2.3.7 及更早版本支持 macOS 12）。Apple 芯片选 `arm64`，Intel 芯片选 `x64`。打开对应架构的 DMG，将 TeXora.app 拖入「应用程序」。签名类型见对应 Release。
 
 编译文档需要本机 TeX 发行版。安装 [MacTeX](https://tug.org/mactex/) 后，从 Finder 打开 TeXora 即可识别 `/Library/TeX/texbin`。也可在「设置 → 宏包与 TeX 环境」指定引擎目录。中文文档可用 XeLaTeX 编译。局部预览可使用 Ghostscript 或 Poppler。编辑器支持 ⌘S 保存、⌘⇧O 打开文件、⌘⌥B 编译。
 
