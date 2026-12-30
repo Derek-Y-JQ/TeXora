@@ -83,10 +83,8 @@ export default async function ({ evalJs, sleep, send, press, shot }) {
     // The wipe covers the border and is parked clear of the edge, so no frame or sliver shows.
     const wipeBox=await evalJs('(()=>{const s=getComputedStyle(document.querySelector("#btnBuild"),"::before");return [s.top,s.left,s.right,s.bottom]})()');
     assert.deepEqual(wipeBox,['-1px','-1px','-1px','-1px']);
-    // The host's real cursor can hover the button at any time, which un-parks the wipe by design.
     let wipeParked=false;
     for(let i=0;i<15;i++){
-      if(i%8===0)await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:10,y:400});
       wipeParked=await evalJs('(()=>{const b=document.querySelector("#btnBuild"),m=new DOMMatrix(getComputedStyle(b,"::before").transform);return m.m41<=-(b.offsetWidth+1)})()');
       if(wipeParked)break;
       await sleep(30);
