@@ -56,7 +56,7 @@ export function openCodeDialog(kind = 'code') {
           ctx.editor.editor.pushUndoStop();
           if(rootDoc?.model===target){const pos=target.getPositionAt(patch.offset);ctx.editor.editor.executeEdits('insert-code',[...(patch.text?[{range:{startLineNumber:pos.lineNumber,endLineNumber:pos.lineNumber,startColumn:pos.column,endColumn:pos.column},text:patch.text}]:[]),edit]);}
           else{
-            if(patch.text){if(rootDoc){const pos=rootDoc.model.getPositionAt(patch.offset);rootDoc.model.pushEditOperations([],[{range:{startLineNumber:pos.lineNumber,endLineNumber:pos.lineNumber,startColumn:pos.column,endColumn:pos.column},text:patch.text}],()=>null);}else{const text=read.text.slice(0,patch.offset)+patch.text+read.text.slice(patch.offset);const written=await ctx.api.fs.write(rootFile,text);if(!written.ok)throw Error(written.error || '导言区写入失败');}}
+            if(patch.text){if(rootDoc){const pos=rootDoc.model.getPositionAt(patch.offset);rootDoc.model.pushEditOperations([],[{range:{startLineNumber:pos.lineNumber,endLineNumber:pos.lineNumber,startColumn:pos.column,endColumn:pos.column},text:patch.text}],()=>null);}else{const text=read.text.slice(0,patch.offset)+patch.text+read.text.slice(patch.offset);const written=await ctx.api.fs.write(rootFile,text,{expectedMtime:read.mtime});if(!written.ok)throw Error(written.error || '导言区写入失败');}}
             ctx.editor.editor.executeEdits('insert-code',[edit]);
           }
           ctx.editor.editor.pushUndoStop();close();toast({type:'success',title:algorithm?'伪代码已插入':'代码块已插入',body:patch.text?'已补充主文档宏包':'已复用已有宏包'});

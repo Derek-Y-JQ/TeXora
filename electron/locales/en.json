@@ -1778,5 +1778,13 @@
 "新建窗口": "New window",
 "最近项目（Ctrl / ⌘ + 点击在新窗口打开）": "Recent projects (Ctrl / ⌘ + click for a new window)",
 "此 Overleaf 项目已在另一个窗口中打开": "This Overleaf project is already open in another window",
-"新窗口的默认引擎；每个窗口可在工具栏单独切换": "Default for new windows; each window can switch its own engine in the toolbar"
+"新窗口的默认引擎；每个窗口可在工具栏单独切换": "Default for new windows; each window can switch its own engine in the toolbar",
+"外部修改版本": "External version",
+"文件已被外部程序修改，尚未保存": "The file was changed by another program and has not been saved",
+"{0}：请在编辑器上方选择重新加载或保留我的": "{0}: choose Reload or Keep mine above the editor",
+"文件已被外部程序修改，未写入": "The file was changed by another program and was not written",
+"无法读取已保存的 API Key": "The saved API key cannot be read",
+"系统凭据服务不可用或已变更，请在 AI 设置中重新填写": "The system credential service is unavailable or has changed. Enter the key again in the AI settings.",
+"API Key 仅在本次运行中有效": "The API key only lasts for this run",
+"系统凭据加密不可用，无法安全保存到磁盘": "System credential encryption is unavailable, so the key cannot be stored safely"
 }

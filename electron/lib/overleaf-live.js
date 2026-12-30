@@ -3,7 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
-const { OTClient, diffToOp, transform } = require('./overleaf-ot');
+const { OTClient, RendererLink, diffToOp, transform } = require('./overleaf-ot');
 const { replaceFile } = require('./atomic-file');
 
 function normalizeAccess(raw) {
@@ -447,6 +447,8 @@ class OverleafLiveManager {
     this.assets = { tex: [], images: [], bib: [], all: [] };
     this.rootFile = '';
     this.docs = new Map(); // docId -> OTClient
+    this.rendererLinks = new Map(); // docId -> RendererLink
+    this._epoch = 0; // changes on every connect/disconnect, so late async work can tell it is stale
     this.docTextCache = new Map(); // docId -> cached decoded text for project-wide search/structure
     this._pendingDocReads = new Map(); // docId -> Promise<string>
     this.users = new Map(); // clientId -> collaborator info
@@ -567,7 +569,7 @@ class OverleafLiveManager {
     else req.resolve(value);
   }
 
-  async _createDefaultBridge(projectId, token) {
+  async _createDefaultBridge(projectId, token, onEvent = (type, payload) => this.handleBridgeEvent(type, payload)) {
     const { BrowserWindow, ipcMain } = require('electron');
     const preloadPath = path.join(__dirname, 'overleaf-bridge-preload.js');
     const win = new BrowserWindow({
@@ -589,7 +591,7 @@ class OverleafLiveManager {
     const webContentsId = win.webContents.id;
     registerBridge(ipcMain, this.session?.session?.webRequest, webContentsId, {
       token,
-      onEvent: (type, payload) => this.handleBridgeEvent(type, payload)
+      onEvent
     });
     const cleanup = () => { liveBridges.delete(webContentsId); };
 
@@ -637,6 +639,8 @@ class OverleafLiveManager {
     if (!ID_RE.test(projectId)) throw new Error('无效的 Overleaf 项目编号');
     await this.disconnect();
 
+    const epoch = this._epoch;
+    const onEvent = (type, payload) => { if (this._epoch === epoch) this.handleBridgeEvent(type, payload); };
     this.projectId = projectId;
     this.token = crypto.randomUUID();
     this.status = 'connecting';
@@ -656,17 +660,24 @@ class OverleafLiveManager {
     connectPromise.catch(() => {});
 
     try {
-      this.bridge = this.bridgeFactory
-        ? await this.bridgeFactory({ projectId, token: this.token, onEvent: (t, p) => this.handleBridgeEvent(t, p) })
-        : await this._createDefaultBridge(projectId, this.token);
+      const bridge = this.bridgeFactory
+        ? await this.bridgeFactory({ projectId, token: this.token, onEvent })
+        : await this._createDefaultBridge(projectId, this.token, onEvent);
+      if (this._epoch !== epoch) {
+        try { bridge.close(); } catch {}
+        throw new Error('连接已取消');
+      }
+      this.bridge = bridge;
       return await connectPromise;
     } catch (err) {
-      await this.disconnect();
+      // A newer connect may already own the shared state.
+      if (this._epoch === epoch) await this.disconnect();
       throw err;
     }
   }
 
   async disconnect() {
+    this._epoch++;
     this._rejectAllPending('已断开 Overleaf 实时连接');
     if (this._connectDeferred) {
       this._connectDeferred.reject(new Error('连接已取消'));
@@ -690,7 +701,9 @@ class OverleafLiveManager {
     this.assets = { tex: [], images: [], bib: [], all: [] };
     this.rootFile = '';
     this.docs.clear();
+    this.rendererLinks.clear();
     this.docTextCache.clear();
+    this._pendingDocReads.clear();
     this._resyncReplayMeta?.clear?.();
     this.users.clear();
     this.commentAnchors.clear();
@@ -899,8 +912,7 @@ class OverleafLiveManager {
     return path.join(this.mirrorBaseDir, this.projectId);
   }
 
-  _mirrorPathForRel(rawRel) {
-    const mirrorDir = this.getMirrorDir();
+  _mirrorPathForRel(rawRel, mirrorDir = this.getMirrorDir()) {
     const rel = safeMirrorRel(rawRel);
     if (!mirrorDir || !rel) return '';
     const resolvedBase = path.resolve(mirrorDir);
@@ -928,7 +940,8 @@ class OverleafLiveManager {
         tex: opts.tex,
         history: null,
         send: mirrorSend,
-        fallbackCacheRoot: opts.fallbackCacheRoot
+        fallbackCacheRoot: opts.fallbackCacheRoot,
+        livePdfs: opts.livePdfs
       });
       return this._mirrorCompiler;
     }
@@ -973,8 +986,8 @@ class OverleafLiveManager {
     } catch {}
   }
 
-  async _writeMirrorFile(rawRel, content) {
-    const target = this._mirrorPathForRel(rawRel);
+  async _writeMirrorFile(rawRel, content, mirrorDir = this.getMirrorDir()) {
+    const target = this._mirrorPathForRel(rawRel, mirrorDir);
     if (!target) return false;
     await fsp.mkdir(path.dirname(target), { recursive: true });
     const tmp = `${target}.${crypto.randomUUID()}.tmp`;
@@ -983,8 +996,8 @@ class OverleafLiveManager {
     return true;
   }
 
-  async _writeMirrorFileIfChanged(rawRel, content, existingMeta = null) {
-    const target = this._mirrorPathForRel(rawRel);
+  async _writeMirrorFileIfChanged(rawRel, content, existingMeta = null, mirrorDir = this.getMirrorDir()) {
+    const target = this._mirrorPathForRel(rawRel, mirrorDir);
     if (!target) return { ok: false, sha1: '', size: 0, wrote: false };
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ''), 'utf8');
     const sha1 = crypto.createHash('sha1').update(buf).digest('hex');
@@ -1046,15 +1059,29 @@ class OverleafLiveManager {
     await walk(mirrorDir);
   }
 
+  /** Returns a check that throws once the live session it was created in has ended. */
+  _currentGuard() {
+    const epoch = this._epoch;
+    return () => {
+      if (this._epoch !== epoch) throw Object.assign(new Error('Overleaf 项目已切换'), { code: 'TEXORA_CANCELLED' });
+    };
+  }
+
   async syncMirror({ force = false } = {}) {
     if (!this.active) throw new Error('尚未连接 Overleaf 实时项目');
     const mirrorDir = this.getMirrorDir();
     if (!mirrorDir) throw new Error('未配置本地镜像缓存目录');
     if (this._mirrorSyncPromise && !force) return this._mirrorSyncPromise;
 
+    // The sync outlives a project switch: everything below is tied to this project's id and
+    // folder, and stops once another session has started.
+    const projectId = this.projectId;
+    const assertCurrent = this._currentGuard();
+
     const runSync = async () => {
       await fsp.mkdir(mirrorDir, { recursive: true });
       const prevManifest = await this._readMirrorManifest(mirrorDir);
+      assertCurrent();
       const prevFiles = prevManifest?.files || {};
       const nextManifestFiles = {};
       const validRels = new Set();
@@ -1070,7 +1097,7 @@ class OverleafLiveManager {
 
       // Fast path: Warm incremental sync (reuses cached binary figures & unchanged docs, skipping full ZIP download!)
       const rootRelCheck = safeMirrorRel(this._normalizeRelPath(this.rootFile));
-      const rootExistsOnDisk = rootRelCheck ? fs.existsSync(this._mirrorPathForRel(rootRelCheck)) : false;
+      const rootExistsOnDisk = rootRelCheck ? fs.existsSync(this._mirrorPathForRel(rootRelCheck, mirrorDir)) : false;
       if (!force && prevManifest && rootExistsOnDisk && relToEntity.size > 0) {
         const docsToFetch = [];
         const filesToFetch = [];
@@ -1078,7 +1105,7 @@ class OverleafLiveManager {
 
         for (const [relLower, { ent, rel }] of relToEntity.entries()) {
           const prevMeta = prevFiles[relLower];
-          const targetPath = this._mirrorPathForRel(rel);
+          const targetPath = this._mirrorPathForRel(rel, mirrorDir);
           if (ent.entityType === 'file') {
             if (prevMeta?.id === ent.id && targetPath && fs.existsSync(targetPath)) {
               reusedFiles.push({ relLower, rel, ent, prevMeta });
@@ -1106,11 +1133,12 @@ class OverleafLiveManager {
           let fetchErrors = 0;
           const DOC_CONCURRENCY = 8;
           for (let i = 0; i < docsToFetch.length; i += DOC_CONCURRENCY) {
+            assertCurrent();
             const batch = docsToFetch.slice(i, i + DOC_CONCURRENCY);
             await Promise.all(batch.map(async ({ relLower, rel, ent, prevMeta }) => {
               try {
                 const text = await this._readDocTextForSearch(ent);
-                const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(String(text ?? ''), 'utf8'), prevMeta);
+                const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(String(text ?? ''), 'utf8'), prevMeta, mirrorDir);
                 if (w.ok) {
                   validRels.add(relLower);
                   nextManifestFiles[relLower] = { id: ent.id, type: 'doc', sha1: w.sha1, size: w.size };
@@ -1123,14 +1151,15 @@ class OverleafLiveManager {
           }
           const FILE_CONCURRENCY = 6;
           for (let i = 0; i < filesToFetch.length; i += FILE_CONCURRENCY) {
+            assertCurrent();
             const batch = filesToFetch.slice(i, i + FILE_CONCURRENCY);
             await Promise.all(batch.map(async ({ relLower, rel, ent, prevMeta }) => {
               if (typeof this.session?.request !== 'function') { fetchErrors++; return; }
               try {
-                const res = await this.session.request(`/project/${this.projectId}/file/${ent.id}`);
+                const res = await this.session.request(`/project/${projectId}/file/${ent.id}`);
                 const buf = Buffer.from(await res.arrayBuffer());
                 if (buf.length <= 64 * 1024 * 1024) {
-                  const w = await this._writeMirrorFileIfChanged(rel, buf, prevMeta);
+                  const w = await this._writeMirrorFileIfChanged(rel, buf, prevMeta, mirrorDir);
                   if (w.ok) {
                     validRels.add(relLower);
                     nextManifestFiles[relLower] = { id: ent.id, type: 'file', sha1: w.sha1, size: w.size };
@@ -1145,12 +1174,14 @@ class OverleafLiveManager {
           if (fetchErrors === 0) synced = true;
         }
       }
+      assertCurrent();
 
       // Cold path (or force sync): single ZIP download + parallel content-deduplicated extraction
       if (!synced && typeof this.session?.zip === 'function') {
         try {
           this.emitToRenderer({ type: 'mirrorProgress', phase: 'downloading', message: '正在下载 Overleaf 项目镜像…' });
-          const buf = await this.session.zip(`/project/${this.projectId}/download/zip`, (p) => {
+          const buf = await this.session.zip(`/project/${projectId}/download/zip`, (p) => {
+            assertCurrent();
             if (!p) return;
             const pct = p.totalBytes ? Math.min(99, Math.round((p.receivedBytes / p.totalBytes) * 100)) : null;
             const kb = Math.round((p.receivedBytes || 0) / 1024);
@@ -1161,6 +1192,7 @@ class OverleafLiveManager {
                 : '正在等待 Overleaf 打包镜像…';
             this.emitToRenderer({ type: 'mirrorProgress', phase: p.phase || 'downloading', message: msg });
           });
+          assertCurrent();
           this.emitToRenderer({ type: 'mirrorProgress', phase: 'extracting', message: '正在解压 Overleaf 本地镜像…' });
           const AdmZip = require('adm-zip');
           const zip = new AdmZip(buf);
@@ -1177,11 +1209,12 @@ class OverleafLiveManager {
           }
           const WRITE_CONCURRENCY = 12;
           for (let i = 0; i < entries.length; i += WRITE_CONCURRENCY) {
+            assertCurrent();
             const batch = entries.slice(i, i + WRITE_CONCURRENCY);
             await Promise.all(batch.map(async ({ entry, rel, relLower }) => {
               const data = entry.getData();
               const prevMeta = prevFiles[relLower];
-              const w = await this._writeMirrorFileIfChanged(rel, data, prevMeta);
+              const w = await this._writeMirrorFileIfChanged(rel, data, prevMeta, mirrorDir);
               if (w.ok) {
                 validRels.add(relLower);
                 const mapped = relToEntity.get(relLower)?.ent;
@@ -1197,6 +1230,7 @@ class OverleafLiveManager {
           }
           synced = true;
         } catch {
+          assertCurrent();
           synced = false;
         }
       }
@@ -1205,6 +1239,7 @@ class OverleafLiveManager {
         const entities = [...relToEntity.values()];
         const CONCURRENCY = 6;
         for (let i = 0; i < entities.length; i += CONCURRENCY) {
+          assertCurrent();
           const batch = entities.slice(i, i + CONCURRENCY);
           await Promise.all(batch.map(async ({ ent, rel }) => {
             const relLower = rel.toLowerCase();
@@ -1212,17 +1247,17 @@ class OverleafLiveManager {
             try {
               if (ent.entityType === 'doc') {
                 const text = await this._readDocTextForSearch(ent);
-                const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(String(text ?? ''), 'utf8'), prevMeta);
+                const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(String(text ?? ''), 'utf8'), prevMeta, mirrorDir);
                 if (w.ok) {
                   validRels.add(relLower);
                   nextManifestFiles[relLower] = { id: ent.id, type: 'doc', sha1: w.sha1, size: w.size };
                   filesCount++;
                 }
               } else if (ent.entityType === 'file' && typeof this.session?.request === 'function') {
-                const res = await this.session.request(`/project/${this.projectId}/file/${ent.id}`);
+                const res = await this.session.request(`/project/${projectId}/file/${ent.id}`);
                 const buf = Buffer.from(await res.arrayBuffer());
                 if (buf.length <= 64 * 1024 * 1024) {
-                  const w = await this._writeMirrorFileIfChanged(rel, buf, prevMeta);
+                  const w = await this._writeMirrorFileIfChanged(rel, buf, prevMeta, mirrorDir);
                   if (w.ok) {
                     validRels.add(relLower);
                     nextManifestFiles[relLower] = { id: ent.id, type: 'file', sha1: w.sha1, size: w.size };
@@ -1236,14 +1271,17 @@ class OverleafLiveManager {
       }
 
       // Overlay currently joined OT docs from memory so recent edits are never clobbered
+      assertCurrent();
       this._mirrorWrittenText.clear();
       for (const [docId, client] of this.docs.entries()) {
+        assertCurrent();
         const ent = this.idToEntity.get(docId);
         const rel = safeMirrorRel(ent?.rel || '');
         if (!rel) continue;
         const relLower = rel.toLowerCase();
         const text = String(client.text ?? '');
-        const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(text, 'utf8'), nextManifestFiles[relLower] || prevFiles[relLower]);
+        const w = await this._writeMirrorFileIfChanged(rel, Buffer.from(text, 'utf8'), nextManifestFiles[relLower] || prevFiles[relLower], mirrorDir);
+        assertCurrent();
         if (w.ok) {
           validRels.add(relLower);
           nextManifestFiles[relLower] = { id: ent.id, type: 'doc', sha1: w.sha1, size: w.size };
@@ -1251,9 +1289,11 @@ class OverleafLiveManager {
         }
       }
 
+      assertCurrent();
       if (validRels.size > 0) {
         await this._pruneMirrorStale(mirrorDir, validRels);
         await this._writeMirrorManifest(nextManifestFiles, mirrorDir);
+        assertCurrent();
       }
 
       this._mirrorDirtyDocs.clear();
@@ -1278,6 +1318,9 @@ class OverleafLiveManager {
       await this.syncMirror({ force: false });
       return;
     }
+    const { projectId } = this;
+    const mirrorDir = this.getMirrorDir();
+    const assertCurrent = this._currentGuard();
     const dirtyDocs = new Set([...this._mirrorDirtyDocs, ...this.docs.keys()]);
     this._mirrorDirtyDocs.clear();
     for (const docId of dirtyDocs) {
@@ -1288,9 +1331,9 @@ class OverleafLiveManager {
       if (text === null) continue;
       const str = String(text);
       if (this._mirrorWrittenText.get(docId) === str) continue;
-      if (await this._writeMirrorFile(ent.rel, Buffer.from(str, 'utf8')).catch(() => false)) {
-        this._mirrorWrittenText.set(docId, str);
-      }
+      const written = await this._writeMirrorFile(ent.rel, Buffer.from(str, 'utf8'), mirrorDir).catch(() => false);
+      assertCurrent();
+      if (written) this._mirrorWrittenText.set(docId, str);
     }
 
     const pendingFiles = [...this._mirrorPendingFiles];
@@ -1299,12 +1342,13 @@ class OverleafLiveManager {
       const ent = this.idToEntity.get(fileId);
       if (!ent || ent.entityType !== 'file' || typeof this.session?.request !== 'function') continue;
       try {
-        const res = await this.session.request(`/project/${this.projectId}/file/${ent.id}`);
+        const res = await this.session.request(`/project/${projectId}/file/${ent.id}`);
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length <= 64 * 1024 * 1024) {
-          await this._writeMirrorFile(ent.rel, buf);
+          await this._writeMirrorFile(ent.rel, buf, mirrorDir);
         }
       } catch {}
+      assertCurrent();
     }
   }
 
@@ -1333,7 +1377,19 @@ class OverleafLiveManager {
     return this.resolveVirtualPath(rawFile);
   }
 
-  async compileLocal({ live = false, background = false, forceSync = false } = {}) {
+  async compileLocal(opts = {}) {
+    const epoch = this._epoch;
+    try {
+      const res = await this._compileLocal(opts);
+      return this._epoch === epoch ? res : { ok: false, cancelled: true };
+    } catch (err) {
+      if (this._epoch !== epoch) return { ok: false, cancelled: true };
+      throw err;
+    }
+  }
+
+  async _compileLocal({ live = false, background = false, forceSync = false } = {}) {
+    const assertCurrent = this._currentGuard();
     if (!this.active) throw new Error('尚未连接 Overleaf 实时项目');
     const compiler = this._ensureMirrorCompiler();
     if (!compiler) throw new Error('本地编译器不可用');
@@ -1368,6 +1424,7 @@ class OverleafLiveManager {
 
     if (forceSync) await this.syncMirror({ force: true });
     else await this._flushMirrorDelta();
+    assertCurrent();
 
     const mirrorDir = this.getMirrorDir();
     const rootRel = safeMirrorRel(this._normalizeRelPath(this.rootFile));
@@ -1376,6 +1433,7 @@ class OverleafLiveManager {
     if (!mirrorRootFile) throw new Error('主文档路径不安全，无法本地镜像编译');
     if (!fs.existsSync(mirrorRootFile)) {
       await this.syncMirror({ force: true });
+      assertCurrent();
     }
     if (!fs.existsSync(mirrorRootFile)) {
       throw new Error(`本地镜像中未找到主文档：${rootRel}`);
@@ -1408,6 +1466,7 @@ class OverleafLiveManager {
       fastIncremental: true,
       skipRootPdfCopy: true,
       onEarlyPdf: ({ previewPdf, at }) => {
+        assertCurrent();
         this.emitToRenderer({
           type: 'mirrorPreview',
           rootFile: this.rootFile,
@@ -1418,6 +1477,7 @@ class OverleafLiveManager {
       }
     });
 
+    assertCurrent();
     if (res?.cancelled || res?.queued || res?.needsProjectBuild) return res;
 
     const problems = Array.isArray(res?.problems)
@@ -1573,6 +1633,7 @@ class OverleafLiveManager {
     const version = Number(res.version) || 0;
     const client = new OTClient({ docId: entity.id, text, version, includeHash: true });
     this.docs.set(entity.id, client);
+    this.rendererLinks.set(entity.id, new RendererLink(text));
     this.docTextCache.set(entity.id, text);
     if (this.mirrorReady) this._mirrorDirtyDocs.add(entity.id);
     this._recordDocRanges(entity, res.ranges);
@@ -1590,6 +1651,7 @@ class OverleafLiveManager {
     const entity = this.pathToEntity.get(docIdOrPath) || this.idToEntity.get(docIdOrPath);
     const docId = entity ? entity.id : docIdOrPath;
     this.docs.delete(docId);
+    this.rendererLinks.delete(docId);
     if (!this.active) return { ok: true };
     try {
       await this._requestBridge('leaveDoc', { docId }, 5000);
@@ -1597,7 +1659,27 @@ class OverleafLiveManager {
     return { ok: true };
   }
 
-  applyLocalChanges(docIdOrPath, changes, finalText) {
+  /** For an editor that may have missed ops, such as one that was still opening the document. */
+  resendRemoteOps(docId, seen = 0) {
+    this.rendererLinks.get(docId)?.ack(seen);
+    this._pushToRenderer(docId);
+    return { ok: true };
+  }
+
+  _pushToRenderer(docId) {
+    const link = this.rendererLinks.get(docId);
+    const path = this.idToEntity.get(docId)?.path || '';
+    const version = this.docs.get(docId)?.version;
+    for (const { n, op } of link?.queue || []) {
+      this.emitToRenderer({ type: 'remoteOp', docId, path, op, n, base: link.received, version });
+    }
+  }
+
+  /**
+   * `sync` places the change among the remote ops sent to the editor: `seq` numbers the
+   * editor's messages, `seen` is the last remote op it had applied (see RendererLink).
+   */
+  applyLocalChanges(docIdOrPath, changes, finalText, sync = null) {
     if (!this.active) throw new Error('尚未连接 Overleaf 实时项目');
     if (this.status !== 'connected') throw new Error('Overleaf 实时连接已断开，请等待重连后再编辑');
     if (!['owner', 'readAndWrite', 'read-write'].includes(this.access)) {
@@ -1608,12 +1690,16 @@ class OverleafLiveManager {
     const client = this.docs.get(docId);
     if (!client) throw new Error('文档尚未加入实时会话');
 
-    const packet = client.applyLocalChanges(changes, finalText);
+    let link = this.rendererLinks.get(docId);
+    if (!link) this.rendererLinks.set(docId, link = new RendererLink(client.text));
+    const packet = client.applyLocal(link.receive(changes, finalText, sync));
     this.docTextCache.set(docId, client.text);
     if (this.mirrorReady) this._mirrorDirtyDocs.add(docId);
     if (packet) {
       this._sendBridgeCmd('applyOtUpdate', { docId, update: packet });
     }
+    // Anything still queued crossed this change on its way, so the editor has skipped it.
+    this._pushToRenderer(docId);
     return { pending: client.pending, version: client.version };
   }
 
@@ -1668,6 +1754,11 @@ class OverleafLiveManager {
       }
 
       const finalText = activeClient.text;
+      const link = this.rendererLinks.get(docId);
+      if (link) {
+        link.send(diffToOp(oldLocalText, finalText));
+        this._pushToRenderer(docId);
+      }
       this.docTextCache.set(docId, finalText);
       if (this.mirrorReady) this._mirrorDirtyDocs.add(docId);
       this.emitToRenderer({
@@ -2328,15 +2419,20 @@ class OverleafLiveManager {
             this._sendBridgeCmd('applyOtUpdate', { docId, update: res.nextPacket });
           }
         } else if (res.kind === 'remote' && res.remoteOp?.length) {
-          const entity = this.idToEntity.get(docId);
-          this.emitToRenderer({
-            type: 'remoteOp',
-            docId,
-            path: entity?.path || '',
-            op: res.remoteOp,
-            version: client.version,
-            meta: payload?.meta || null
-          });
+          const link = this.rendererLinks.get(docId);
+          if (link) {
+            const { n, op } = link.send(res.remoteOp);
+            this.emitToRenderer({
+              type: 'remoteOp',
+              docId,
+              path: this.idToEntity.get(docId)?.path || '',
+              op,
+              n,
+              base: link.received,
+              version: client.version,
+              meta: payload?.meta || null
+            });
+          }
         }
         this.emitToRenderer({
           type: 'docSyncState',

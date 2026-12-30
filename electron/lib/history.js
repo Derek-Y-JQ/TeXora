@@ -9,6 +9,11 @@ const crypto = require('node:crypto');
 const { readTextFile, writeTextFile } = require('./encoding');
 const { replaceFileSync } = require('./atomic-file');
 
+// The newest snapshots of a file are all kept; older automatic ones are thinned to one per bucket.
+const RECENT_PER_FILE = 30;
+const MAX_ITEMS = 400;
+const AUTO_REASONS = new Set(['save', 'build']);
+
 function hash(str) {
   return crypto.createHash('sha1').update(str).digest('hex').slice(0, 16);
 }
@@ -34,11 +39,13 @@ class History {
     this.indexFile = '';
     this.items = [];
     this.maxDays = 14;
+    this.intervalMinutes = 8;
   }
 
-  setRoot(root, maxDays = 14) {
+  setRoot(root, maxDays = 14, intervalMinutes = 8) {
     this.root = root || '';
     this.maxDays = maxDays;
+    this.intervalMinutes = Number(intervalMinutes) > 0 ? Number(intervalMinutes) : 8;
     this.dir = path.join(this.baseDir, hash(this.root));
     this.indexFile = path.join(this.dir, 'index.json');
     this.items = [];
@@ -63,16 +70,32 @@ class History {
 
   prune() {
     const cutoff = Date.now() - this.maxDays * 86400000;
+    const bucketMs = this.intervalMinutes * 60000;
+    const files = new Map(); // file -> { auto, bucket, total }
     const keep = [];
-    for (const it of this.items) {
-      if (it.at < cutoff) {
-        try { fs.rmSync(path.join(this.dir, it.id), { force: true }); } catch {}
-      } else keep.push(it);
-    }
-    if (keep.length > 400) {
-      for (const it of keep.splice(400)) {
-        try { fs.rmSync(path.join(this.dir, it.id), { force: true }); } catch {}
+    for (const it of this.items) { // newest first
+      if (it.at < cutoff) continue;
+      const seen = files.get(it.file) || { auto: 0, bucket: null, total: 0 };
+      files.set(it.file, seen);
+      if (AUTO_REASONS.has(it.reason) && ++seen.auto > RECENT_PER_FILE) {
+        const bucket = Math.floor(it.at / bucketMs);
+        if (bucket === seen.bucket) continue;
+        seen.bucket = bucket;
       }
+      seen.total++;
+      keep.push(it);
+    }
+    // Over the limit, the file with the most snapshots gives up its oldest one, so a
+    // file that is saved constantly cannot push out the history of the others.
+    while (keep.length > MAX_ITEMS) {
+      const [file, seen] = [...files].reduce((a, b) => (b[1].total > a[1].total ? b : a));
+      keep.splice(keep.findLastIndex((it) => it.file === file), 1);
+      seen.total--;
+    }
+    const kept = new Set(keep.map((it) => it.id));
+    for (const it of this.items) {
+      if (kept.has(it.id)) continue;
+      try { fs.rmSync(path.join(this.dir, it.id), { force: true }); } catch {}
     }
     this.items = keep;
     this._save();

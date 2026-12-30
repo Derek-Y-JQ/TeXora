@@ -581,8 +581,9 @@ function parseLatexLog(text, opts = {}) {
 }
 
 class Compiler {
-  constructor({ store, project, tex, history, send, fallbackCacheRoot, execute = run }) {
+  constructor({ store, project, tex, history, send, fallbackCacheRoot, livePdfs = null, execute = run }) {
     this.execute = execute;
+    this.livePdfs = livePdfs;
     this.store = store;
     this.project = project;
     this.tex = tex;
@@ -2286,7 +2287,7 @@ class Compiler {
       };
       checkCancelled();
       this.lastResult = result;
-      if (ok && this.history) {
+      if (ok && this.history && this.store.get('files.historyEnabled', true) && this.store.get('files.snapshotOnBuild', true)) {
         this.history.snapshot(rootFile, sourceText, 'build');
       }
       if (ok && this._pendingFmtWarm) {
@@ -2471,8 +2472,24 @@ class Compiler {
     const hash=crypto.createHash('sha256').update(bytes).digest('hex');
     const dir=path.join(this.fallbackCacheRoot,'pdf-documents');await fsp.mkdir(dir,{recursive:true});
     const file=path.join(dir,hash+'.pdf');
-    try{await fsp.writeFile(file,bytes,{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;}
+    try{await fsp.writeFile(file,bytes,{flag:'wx'});}catch(e){if(e.code!=='EEXIST')throw e;await fsp.utimes(file,new Date(),new Date()).catch(()=>{});}
+    await this.prunePdfs(dir).catch(()=>{});
     return file;
+  }
+
+  /** Every build adds a snapshot: keep the newest ones and those a window may still read. */
+  async prunePdfs(dir, keep = 20) {
+    if (!this.livePdfs) return;
+    const names = (await fsp.readdir(dir)).filter((name) => /^[0-9a-f]{64}\.pdf$/.test(name));
+    if (names.length <= keep) return;
+    const files = await Promise.all(names.map(async (name) => {
+      const file = path.join(dir, name);
+      return { file, at: (await fsp.stat(file).catch(() => null))?.mtimeMs || 0 };
+    }));
+    files.sort((a, b) => b.at - a.at);
+    const live = new Set(this.livePdfs().map((file) => path.resolve(file)));
+    // On Windows a file that is still open cannot be deleted; the next build tries again.
+    for (const { file } of files.slice(keep)) if (!live.has(path.resolve(file))) await fsp.rm(file, { force: true }).catch(() => {});
   }
 
   async renderUncached(pdfPath, previewDir, signature) {

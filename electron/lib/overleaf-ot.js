@@ -488,7 +488,45 @@ class OTClient {
   }
 }
 
+/**
+ * Keeps the editor's text and an OTClient's text in step across IPC, where an edit and a
+ * remote op can cross. Every remote op sent to the editor is numbered (`n`) and addressed
+ * to the last editor message taken in (`base`). The editor applies an op only when it has
+ * sent nothing since `base`; otherwise it ignores the op, and the message that crossed it
+ * brings `receive` here to rebase both sides, after which the op is sent again.
+ */
+class RendererLink {
+  constructor(text) {
+    this.text = String(text ?? ''); // the editor's text as of message `received` and op `sent - queue.length`
+    this.received = 0;
+    this.sent = 0;
+    this.queue = []; // [{ n, op }] sent to the editor, not known to be applied
+  }
+
+  send(op) {
+    const item = { n: ++this.sent, op };
+    this.queue.push(item);
+    return item;
+  }
+
+  /** The editor has applied every op up to number `seen`. */
+  ack(seen) {
+    while (this.queue.length && this.queue[0].n <= seen) this.text = applyOp(this.text, this.queue.shift().op);
+  }
+
+  /** Take in an edit; returns the op to apply to the OTClient. */
+  receive(changes, finalText, sync = null) {
+    this.ack(Number.isFinite(sync?.seen) ? sync.seen : this.sent);
+    this.received = Number.isFinite(sync?.seq) ? sync.seq : this.received + 1;
+    let local = changesToOp(this.text, changes, finalText);
+    this.text = applyOp(this.text, local);
+    for (const item of this.queue) [local, item.op] = transformX(local, item.op);
+    return local;
+  }
+}
+
 module.exports = {
+  RendererLink,
   normalizeOp,
   compose,
   applyOp,

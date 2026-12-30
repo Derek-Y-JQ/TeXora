@@ -56,10 +56,15 @@ let problemsOpen = false;
 let problemCursor = -1;
 const pendingExternalPaths = new Set();
 const externalConflicts = new Map();
+const promptedMissingFiles = new Set();
+let installPromptOpen = false;
 let lastPages = [];
 let buildStartedAt = 0;
 let dirtyStatusTimer = null;
 let buildPreparing = false;
+let pendingBuild = null; // options of a build asked for while another one was running
+let currentBuild = null; // { opts, revision } of the running build
+let editRevision = 0; // counts edits, to tell whether a finished build is already out of date
 
 /* --------------------------------------------------------------------- boot */
 async function bootPdfPopout() {
@@ -210,6 +215,11 @@ async function boot() {
       control?.focus();
     }});
   }
+  if (info.credentialIssue === 'locked') {
+    toast({ type: 'warn', title: '无法读取已保存的 API Key', body: '系统凭据服务不可用或已变更，请在 AI 设置中重新填写', timeout: 12000, onClick: () => ctx.settingsUI.open('ai') });
+  } else if (info.credentialIssue === 'session') {
+    toast({ type: 'warn', title: 'API Key 仅在本次运行中有效', body: '系统凭据加密不可用，无法安全保存到磁盘', timeout: 12000 });
+  }
   setTimeout(() => {
     const g = ctx.state.settings?.general || {};
     if (g.autoCheckUpdates !== false && Date.now() - Number(g.lastUpdateCheck || 0) > 24 * 3600 * 1000) {
@@ -349,8 +359,11 @@ function chooseDocumentEncoding(anchor) {
         doc.bom = Boolean(res.bom);
         doc.eol = res.eol || doc.eol || 'LF';
         doc.savedText = res.text;
+        doc.mtime = res.mtime;
         doc.dirty = false;
         doc.model.setValue(res.text);
+        externalConflicts.delete(doc.path);
+        renderExternalConflictBanner();
         updateDocumentMetaStatus(doc);
         renderTabs();
         toast({ type: 'info', title: '已切换编码读取', body: label });
@@ -362,7 +375,8 @@ function chooseDocumentEncoding(anchor) {
       label: `转为 ${label} 保存`,
       onClick: async () => {
         const text = doc.model.getValue();
-        const res = await api.fs.write(doc.path, text, { encoding: enc });
+        const res = await writeDocument(doc, text, { encoding: enc });
+        if (res?.conflict) return notifyExternalConflict(doc);
         if (!res?.ok) return toast({ type: 'error', title: '编码转换保存失败', body: res?.error || '' });
         doc.encoding = res.encoding || enc;
         doc.bom = enc === 'utf-16le' || enc === 'utf-16be';
@@ -979,6 +993,9 @@ function resetProjectPreview() {
   ctx.state.build.result = null;
   ctx.state.externalPdf='';
   ctx.state.problems=[];ctx.state.log='';ctx.state.build.stopping=false;
+  pendingBuild = null;
+  currentBuild = null;
+  clearTimeout(liveTimer);
   setBuildStatus('idle','空闲');updateBadges();renderProblems();ctx.editor?.setProblems([]);
   ctx.preview.clear();
   ctx.preview.setBusy(false);
@@ -1033,6 +1050,7 @@ function openRecentProject(path, event) {
 }
 
 let projectOpenRequest = 0;
+let overleafOpenRequest = 0; // the last request that connects to Overleaf
 async function openProject(path) {
   // Already open elsewhere: switch to that window before touching anything in this one.
   if (path && (await api.project.focusOther(path))?.focused) return;
@@ -1118,6 +1136,16 @@ function isOverleafLivePath(p) {
   return typeof p === 'string' && p.startsWith('overleaf://');
 }
 
+function pushOverleafEdit(doc, changes) {
+  const seq = ++doc.sentEdits;
+  doc.unsent = false;
+  void api.overleaf.liveApplyChanges(doc.docId, changes, doc.model.getValue(), { seq, seen: doc.seenOps }).then((r) => {
+    if (!r || r.ok) return;
+    doc.unsent = true;
+    toast({ type: 'error', title: 'Overleaf 同步失败', body: r.error || '' });
+  });
+}
+
 function applyRemoteOpToModel(model, op) {
   for (const c of op || []) {
     if (typeof c.i === 'string' && c.i.length > 0) {
@@ -1144,19 +1172,24 @@ async function openOverleafLive(projectId, projectName = '') {
     const ok = await ctx.dialogs.confirm({ title: '切换项目', message: '当前本地项目有未保存的修改，保存全部文件后进入 Overleaf 实时模式？', confirmText: '保存并切换' });
     if (!ok || !(await saveAll())) return;
   }
-  const request = ++projectOpenRequest;
+  const request = overleafOpenRequest = ++projectOpenRequest;
   clearMathPreviewCache();
   resetProjectPreview();
   setBuildStatus('building', '正在连接 Overleaf…');
   const transition = playOverleafTransition({ projectName: projectName || 'Overleaf', stage: '正在建立实时连接…' });
   const res = await api.overleaf.liveConnect(projectId);
   if (request !== projectOpenRequest) {
+    // Another project was opened meanwhile. Close this connection, unless a newer one replaced it.
+    if (res?.ok && request === overleafOpenRequest) await api.overleaf.liveDisconnect().catch(() => {});
     await transition.finish(true);
     return;
   }
   if (!res?.ok) {
-    await transition.finish(true);
+    // The previous project is still open: give it its preview and build state back.
+    previewSuspended = false;
     setBuildStatus('idle', '连接失败');
+    if (ctx.state.project.root && !ctx.state.overleafLive?.active) void openPreviewOnLoad();
+    await transition.finish(true);
     return toast({ type: 'error', title: 'Overleaf 实时连接失败', body: res?.error || '请检查登录状态后重试' });
   }
   await api.project.close().catch(() => {});
@@ -1420,6 +1453,11 @@ function onOverleafLiveEvent(event) {
   if (event.type === 'remoteOp') {
     const doc = [...ctx.state.docs.values()].find((d) => d.docId === event.docId || d.path === event.path);
     if (!doc) return;
+    // An op that crossed an edit on its way here no longer fits this text. It comes again,
+    // rebased, once the main process has received that edit.
+    if (event.base !== doc.sentEdits || event.n !== doc.seenOps + 1) return;
+    doc.seenOps = event.n;
+    editRevision++;
     doc.applyingRemote = true;
     try {
       applyRemoteOpToModel(doc.model, event.op);
@@ -1438,14 +1476,8 @@ function onOverleafLiveEvent(event) {
   if (event.type === 'docResynced') {
     const doc = [...ctx.state.docs.values()].find((d) => d.docId === event.docId || d.path === event.path);
     if (!doc) return;
-    doc.applyingRemote = true;
-    try {
-      doc.model.setValue(event.text || '');
-      doc.savedText = doc.model.getValue();
-      doc.dirty = false;
-    } finally {
-      doc.applyingRemote = false;
-    }
+    // The new text itself arrives as a remote op. Edits that were refused while offline go out now.
+    if (doc.unsent) pushOverleafEdit(doc, []);
     if (ctx.state.overleafLive.compileMode === 'local') scheduleLivePreview();
     toast({ type: 'info', title: 'Overleaf 文档已重新同步', body: doc.name });
     return;
@@ -1630,9 +1662,14 @@ async function openDocument(path, opts = {}) {
         savedText: res.text || '',
         isOverleafLive: true,
         docId: res.docId,
-        applyingRemote: false
+        applyingRemote: false,
+        sentEdits: 0,
+        seenOps: 0,
+        unsent: false
       };
       ctx.state.docs.set(path, doc);
+      // Collaborators may have typed between joining and this point.
+      void api.overleaf.liveResendOps(doc.docId, 0);
       model.onDidChangeContent((event) => {
         if (doc.applyingRemote) return;
         const changes = (event?.changes || []).map((c) => ({
@@ -1640,12 +1677,10 @@ async function openDocument(path, opts = {}) {
           rangeLength: c.rangeLength,
           text: c.text
         }));
-        const finalText = doc.model.getValue();
-        doc.savedText = finalText;
+        doc.savedText = doc.model.getValue();
         doc.dirty = false;
-        void api.overleaf.liveApplyChanges(doc.docId, changes, finalText).then((r) => {
-          if (r && !r.ok) toast({ type: 'error', title: 'Overleaf 同步失败', body: r.error || '' });
-        });
+        editRevision++;
+        pushOverleafEdit(doc, changes);
         if (ctx.state.overleafLive?.compileMode === 'local') scheduleLivePreview();
         refreshOutlineSoon();
         updateStats();
@@ -1671,6 +1706,7 @@ async function openDocument(path, opts = {}) {
       ctx.state.docs.set(path, doc);
       model.onDidChangeContent(() => {
         doc.dirty = doc.model.getValue() !== doc.savedText;
+        editRevision++;
         scheduleAutosave(doc);
         scheduleLivePreview();
         refreshOutlineSoon();
@@ -1734,7 +1770,45 @@ function saveDocument(path = ctx.state.activePath, options = {}) {
   return pending;
 }
 
-async function saveDocumentNow(path, { silent = false } = {}) {
+/**
+ * Write an open document unless its file changed on disk since it was last read or saved.
+ * In that case nothing is written and the conflict banner offers the choice.
+ */
+async function writeDocument(doc, text, opts = {}) {
+  if (externalConflicts.has(doc.path)) return { ok: false, conflict: true };
+  for (;;) {
+    const res = await api.fs.write(doc.path, text, { ...opts, expectedMtime: doc.mtime });
+    if (!res?.conflict) return res;
+    // Touched, but with the text we already know: nothing would be lost.
+    if (res.disk.text === doc.savedText || res.disk.text === text) { doc.mtime = res.disk.mtime; continue; }
+    setExternalConflict(doc.path, res.disk);
+    renderExternalConflictBanner();
+    return res;
+  }
+}
+
+function setExternalConflict(path, disk) {
+  externalConflicts.set(path, {
+    path,
+    diskText: disk.text,
+    diskMtime: disk.mtime,
+    diskEncoding: disk.encoding,
+    diskBom: disk.bom,
+    diskEol: disk.eol
+  });
+}
+
+function notifyExternalConflict(doc) {
+  toast({
+    type: 'warn',
+    title: '文件已被外部程序修改，尚未保存',
+    body: `${doc.name}：请在编辑器上方选择重新加载或保留我的`,
+    timeout: 7000,
+    onClick: () => { void openDocument(doc.path); }
+  });
+}
+
+async function saveDocumentNow(path, { silent = false, auto = false } = {}) {
   const doc = ctx.state.docs.get(path);
   if (!doc) return false;
   if (doc.isOverleafLive) {
@@ -1746,7 +1820,11 @@ async function saveDocumentNow(path, { silent = false } = {}) {
     return true;
   }
   const text = doc.model.getValue();
-  const res = await api.fs.write(path, text);
+  const res = await writeDocument(doc, text);
+  if (res.conflict) {
+    if (!auto) notifyExternalConflict(doc);
+    return false;
+  }
   if (!res.ok) {
     toast({ type: 'error', title: '保存失败', body: res.error });
     return false;
@@ -1755,10 +1833,6 @@ async function saveDocumentNow(path, { silent = false } = {}) {
   doc.dirty = doc.model.getValue() !== text;
   doc.savedText = text;
   doc.mtime = res.mtime;
-  if (typeof externalConflicts !== 'undefined') {
-    externalConflicts.delete(path);
-    renderExternalConflictBanner();
-  }
   if (ctx.state.settings.files.historyEnabled) await api.history.snapshot(path, text, 'save');
   renderTabs();
   if (!silent) {
@@ -1918,6 +1992,8 @@ async function reloadDocument(path = ctx.state.activePath) {
   doc.savedText = res.text;
   doc.dirty = false;
   doc.mtime = res.mtime;
+  externalConflicts.delete(path);
+  renderExternalConflictBanner();
   renderTabs();
   ctx.editor.doParse();
   updateStats();
@@ -1930,7 +2006,7 @@ function scheduleAutosave(doc) {
   autosaveTimers.set(
     doc.path,
     setTimeout(() => {
-      if (doc.dirty) saveDocument(doc.path, { silent: true });
+      if (doc.dirty) saveDocument(doc.path, { silent: true, auto: true });
     }, delay)
   );
 }
@@ -1941,9 +2017,7 @@ function scheduleLivePreview() {
   if (extOf(ctx.state.activePath) !== 'tex') return;
   clearTimeout(liveTimer);
   const delay = Number(ctx.state.settings.build.liveDelay) || 900;
-  liveTimer = setTimeout(() => {
-    if (!ctx.state.build.running) ctx.cmd('build.run', { live: true });
-  }, delay);
+  liveTimer = setTimeout(() => ctx.cmd('build.run', { live: true }), delay);
 }
 
 async function cycleTab(delta) {
@@ -2108,9 +2182,30 @@ async function checkUpdates(manual = false) {
   }
 }
 
+const isAutoBuild = (opts) => Boolean(opts?.live || opts?.background);
+
+/** A build asked for during another one runs afterwards, if there is anything new to compile. */
+function queueBuild(opts) {
+  if (pendingBuild && isAutoBuild(opts)) pendingBuild = { ...pendingBuild, live: Boolean(pendingBuild.live && opts.live) };
+  else pendingBuild = opts;
+}
+
+function flushPendingBuild() {
+  if (!pendingBuild || buildPreparing || ctx.state.build.running) return;
+  const opts = pendingBuild;
+  pendingBuild = null;
+  const edited = !currentBuild || currentBuild.revision !== editRevision;
+  if (edited || (!isAutoBuild(opts) && isAutoBuild(currentBuild.opts))) void runBuild(opts);
+}
+
 async function runBuild(opts = {}) {
+  if (buildPreparing || ctx.state.build.running) return queueBuild(opts);
+  currentBuild = { opts, revision: editRevision };
+  try { await runBuildNow(opts); } finally { setTimeout(flushPendingBuild, 0); }
+}
+
+async function runBuildNow(opts) {
   const generation = previewGeneration;
-  if (buildPreparing || ctx.state.build.running) return;
   if (ctx.state.overleafLive?.active) {
     const isLocalMirror = ctx.state.overleafLive.compileMode === 'local';
     if (isLocalMirror) {
@@ -2203,7 +2298,7 @@ async function runBuild(opts = {}) {
     }
     // Compilation reads disk, including included files, regardless of build-on-save.
     for (const [path, doc] of ctx.state.docs) {
-      if (doc.dirty && !(await saveDocument(path, { silent: true }))) return;
+      if (doc.dirty && !(await saveDocument(path, { silent: true, auto: isAutoBuild(opts) }))) return;
     }
     if (generation !== previewGeneration) return;
     buildStartedAt = Date.now();
@@ -2232,6 +2327,7 @@ async function runBuild(opts = {}) {
 
 async function stopBuild() {
   if (ctx.state.build.stopping) return;
+  pendingBuild = null;
   ctx.state.build.stopping = true;
   ctx.ribbon.refresh();
   try {
@@ -2300,6 +2396,7 @@ function setBuildStatus(state, text) {
   else if (state === 'error') sb.classList.add('err');
   if (label) label.textContent = text || (state === 'ok' ? '编译成功' : state === 'error' ? '编译失败' : '空闲');
   ctx.emit('build:state', { state, text });
+  if (pendingBuild && state !== 'running') setTimeout(flushPendingBuild, 0);
 }
 
 function handleBuildDone(result) {
@@ -2390,7 +2487,13 @@ function handleBuildDone(result) {
   // Missing package / TeX file prompt (broad allowlist: .sty/.cls/.def/.fd/.bst/.tfm/...)
   const missing = (result.problems || []).find((p) => p.missingFile && !/[\\/]/.test(p.missingFile) && INSTALLABLE_TEX_FILE_RE.test(p.missingFile));
   if (missing && ctx.state.settings.build.autoInstallMissing === 'ask') {
-    promptInstallPackage(missing.missingFile);
+    // Automatic builds repeat on every edit: ask once per file and project. A manual build asks again.
+    const key = `${shellTrustRoot}\n${missing.missingFile}`;
+    if (!installPromptOpen && (!isAutoBuild(result) || !promptedMissingFiles.has(key))) {
+      promptedMissingFiles.add(key);
+      installPromptOpen = true;
+      void promptInstallPackage(missing.missingFile).finally(() => { installPromptOpen = false; });
+    }
   }
   updateStats();
 }
@@ -2863,7 +2966,7 @@ async function editProjectPreamble(transform) {
   const text=transform(before);
   if(text===before)return;
   if(doc)replaceModelText(doc.model,text);
-  else {const written=await api.fs.write(rootFile,text);if(!written.ok)throw Error(written.error || '主文档写入失败');}
+  else {const written=await api.fs.write(rootFile,text,{expectedMtime:read.mtime});if(!written.ok)throw Error(written.error || '主文档写入失败');}
 }
 
 function insertTodo() {
@@ -3110,9 +3213,14 @@ function renderExternalConflictBanner() {
     toast({ type: 'success', title: '已从磁盘重新加载', body: doc.name });
   });
   bar.querySelector('#extConflictKeep')?.addEventListener('click', () => {
+    // The version being replaced stays recoverable in the local history.
+    if (ctx.state.settings.files.historyEnabled) void api.history.snapshot(active, conflict.diskText, 'external');
     doc.mtime = conflict.diskMtime;
+    doc.savedText = conflict.diskText;
+    doc.dirty = doc.model.getValue() !== doc.savedText;
     externalConflicts.delete(active);
     renderExternalConflictBanner();
+    scheduleAutosave(doc);
   });
   bar.querySelector('#extConflictDiff')?.addEventListener('click', () => {
     ctx.dialogs.showDiff({
@@ -3130,6 +3238,25 @@ function renderExternalConflictBanner() {
   });
 }
 
+async function checkExternalChange(docPath, doc) {
+  const open = () => ctx.state.docs.get(docPath) === doc;
+  if (!open()) return false;
+  const st = await api.fs.stat(docPath);
+  if (!st.ok || st.mtime === doc.mtime) return false;
+  const res = await api.fs.read(docPath);
+  if (!open() || !res.ok || res.binary) return false;
+  if (res.text === doc.model.getValue() || res.text === doc.savedText) {
+    doc.mtime = res.mtime;
+    doc.savedText = res.text;
+    doc.dirty = doc.model.getValue() !== res.text;
+    if (externalConflicts.delete(docPath) && doc.dirty) scheduleAutosave(doc);
+    return true;
+  }
+  setExternalConflict(docPath, res);
+  if (!doc.dirty) applyExternalDiskReload(docPath, externalConflicts.get(docPath));
+  return true;
+}
+
 const flushExternalChanges = debounce(async () => {
   const changedPaths = Array.from(pendingExternalPaths);
   pendingExternalPaths.clear();
@@ -3143,38 +3270,10 @@ const flushExternalChanges = debounce(async () => {
   const changedNorm = new Set(changedPaths.map(normalizeFsPathKey));
   let tabsChanged = false;
   for (const [docPath, doc] of ctx.state.docs) {
-    if (doc.isOverleafLive) continue;
-    if (!changedNorm.has(normalizeFsPathKey(docPath))) continue;
-    const st = await api.fs.stat(docPath);
-    if (!st.ok || st.mtime <= doc.mtime) continue;
-    const res = await api.fs.read(docPath);
-    if (!res.ok || res.binary) continue;
-    if (res.text === doc.model.getValue()) {
-      doc.mtime = res.mtime;
-      doc.savedText = res.text;
-      doc.dirty = false;
-      externalConflicts.delete(docPath);
-      tabsChanged = true;
-      continue;
-    }
-    if (!doc.dirty) {
-      doc.model.pushEditOperations([], [{ range: doc.model.getFullModelRange(), text: res.text }], () => null);
-      doc.savedText = res.text;
-      doc.mtime = res.mtime;
-      doc.dirty = false;
-      externalConflicts.delete(docPath);
-      tabsChanged = true;
-    } else {
-      externalConflicts.set(docPath, {
-        path: docPath,
-        diskText: res.text,
-        diskMtime: res.mtime,
-        diskEncoding: res.encoding,
-        diskBom: res.bom,
-        diskEol: res.eol
-      });
-      tabsChanged = true;
-    }
+    if (doc.isOverleafLive || !changedNorm.has(normalizeFsPathKey(docPath))) continue;
+    // In the save queue, so a save of our own is never mistaken for someone else's.
+    doc.saveQueue = (doc.saveQueue || Promise.resolve()).catch(() => false).then(() => checkExternalChange(docPath, doc));
+    if (await doc.saveQueue.catch(() => false)) tabsChanged = true;
   }
   if (tabsChanged) renderTabs();
   renderExternalConflictBanner();

@@ -868,7 +868,7 @@ export class Sidebar {
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(item);
     }
-    const reasonLabel = { build: '编译通过快照', save: '保存快照', manual: '手动快照', 'before-restore': '恢复前快照' };
+    const reasonLabel = { build: '编译通过快照', save: '保存快照', manual: '手动快照', 'before-restore': '恢复前快照', external: '外部修改版本' };
     let html = '<div class="history-list">';
     for (const [day, items] of groups) {
       const today = new Date().toISOString().slice(0, 10) === day;
