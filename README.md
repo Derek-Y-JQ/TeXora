@@ -1,4 +1,4 @@
-# TeXora 2.3 · 本地优先的 LaTeX 写作工作台
+# TeXora 2.4 · 本地优先的 LaTeX 写作工作台
 
 [![Download](https://img.shields.io/badge/Download_Texora-Win_and_Mac-1D4ED8?style=flat-square)](https://github.com/Derek-Y-JQ/TeXora/releases/latest)
 [![Pages](https://img.shields.io/badge/Homepage-0F172A?style=flat-square)](https://derek-y-jq.github.io/TeXora/)
@@ -19,15 +19,16 @@ TeXora 是面向 Windows 和 macOS 的本地 LaTeX 编辑器，把源码、PDF�
 [下载 Windows 和 Mac 安装包](https://github.com/Derek-Y-JQ/TeXora/releases/latest) · [项目主页](https://derek-y-jq.github.io/TeXora/)
 
 
-![TeXora 2.3 日间 Endfield 工作台](docs/screenshots/220-workspace.png)
+![TeXora 2.4 日间 Endfield 工作台](docs/screenshots/220-workspace.png)
 
-## 2.3.7 更新说明
+## 2.4.0 更新说明
 
-- **查找与导航增强**：修复正则查找（`/pattern/`）定位与替换异常；查找栏新增「全词」「正则」「选区」开关，并避免 `Ctrl+Shift+F/H` 与全局搜索冲突；新增 `F8` / `Shift+F8` 快速跳转下一个 / 上一个编译错误。
-- **Overleaf 实时协作稳定性**：修复连接失败时残留隐藏窗口与 IPC 句柄导致无法重连的问题；修复批注等非文本操作被误判为 ACK、同位置并发插入与服务端平局约定不一致的问题；网络抖动重同步时保留并重放未确认的本地编辑。
-- **编译与进程清理**：修复自动编译与手动编译并发触发时的缓存目录竞态及缺包自动重试重复出队问题；退出应用时自动终止仍在运行的 TeX / Biber 子进程。
-- **文件安全与外部修改**：源码与历史快照改为原子写入；批量处理外部文件变化，标签页存在未保存修改时显示「重新加载 / 保留我的 / 对比」冲突提示条；修复重命名或移动非当前标签页/文件夹后保存写回旧路径的问题；拖放移动阻止静默覆盖同名文件；修复 Git 面板对中文文件名与重命名条目的解析。
-- **设置弹窗交互**：修复在设置窗口中点击「恢复默认 / 字体选择 / 查看 Skill」等二级弹窗时关闭设置窗口的问题。
+- **多窗口同时打开多个项目**：`Ctrl+Shift+N` 新建窗口，`Ctrl+Alt+O` 在新窗口打开项目；按住 Ctrl / ⌘ 点击最近项目，也会在新窗口打开。各窗口的编译、历史、Git 和 Overleaf 连接互相独立；从系统双击 `.tex` 文件不再替换当前项目。
+- **macOS 最低版本提高到 13**：Electron 从 38 升级到 45，恢复安全更新支持。macOS 12 用户请继续使用 2.3.7。
+- **文件与历史更安全**：自动保存不再覆盖其他程序刚改过的文件，由你选择重新加载或保留自己的版本；每个文件优先保留最近 30 次历史记录，不再被频繁保存的文件挤掉；「编译成功后创建快照」开关现在会生效；自动清理旧的 PDF 快照。
+- **Overleaf 协作修复**：修复多人同时输入时可能删掉协作者文字、连接失败后编译状态卡住，以及切换项目时镜像串文件的问题。
+- **编译与定位修复**：编译期间的修改会在结束后自动补编；自动编译时，同一个缺失宏包只提示一次；修复简体中文 Windows 上项目路径含中文时，双击 PDF 无法跳回源码的问题（感谢 Azathoth2001 提供补丁）。
+- **其他改进**：API Key 无法解密时照常启动并提示重新填写；文件对话框会记住上次使用的文件夹；macOS 安装包改用压缩率更高的格式。
 
 ## Ask 与 Agent
 
