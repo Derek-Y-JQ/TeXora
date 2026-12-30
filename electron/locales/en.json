@@ -1138,6 +1138,7 @@
 "未找到图片": "Image not found",
 "未找到对应位置": "No matching position found",
 "未找到对应源码位置": "No matching source position found",
+"找不到 SyncTeX 对应的源文件，请检查路径并重新编译。": "The source file for this SyncTeX position was not found. Check the path and recompile.",
 "未找到已安装的同名宏包。可点击右上角「安装」尝试从 CTAN 下载。": "No installed package with that name. Click \"Install\" at the top right to try downloading it from CTAN.",
 "未找到当前 TeX 发行版的宏包管理器（TeX Live / TinyTeX：tlmgr；MiKTeX：mpm）": "No package manager found for the current TeX distribution (TeX Live / TinyTeX: tlmgr; MiKTeX: mpm)",
 "未找到文献条目": "No bibliography entries found",

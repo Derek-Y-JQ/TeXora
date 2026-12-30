@@ -106,6 +106,29 @@ function statStamp(file) {
   }
 }
 
+async function resolveSyncTeXInput(rootDir, input, logFile) {
+  const file = path.resolve(rootDir, input.trim());
+  if (!input.includes('\uFFFD') && statStamp(file).exists) return file;
+  if (!logFile) return '';
+
+  // run() streams UTF-8. Recover the original Input bytes if a character
+  // crossed a chunk boundary or Windows TeX wrote the path in CP936.
+  // Latin-1 maps bytes 1:1 so other fields can use a different encoding.
+  const raw = await fsp.readFile(logFile, 'latin1').catch(() => '');
+  const field = /^Input:([^\r\n]+)/m.exec(raw)?.[1];
+  if (!field) return '';
+  const bytes = Buffer.from(field, 'latin1');
+  const encodings = process.platform === 'win32' ? ['utf-8', 'gb18030'] : ['utf-8'];
+  for (const encoding of encodings) {
+    try {
+      const name = new TextDecoder(encoding, { fatal: true }).decode(bytes).trim();
+      const candidate = path.resolve(rootDir, name);
+      if (statStamp(candidate).exists) return candidate;
+    } catch { /* Invalid byte sequence for this encoding. */ }
+  }
+  return '';
+}
+
 function mergeSearchEnvVar(existingVal, extraDirs = []) {
   const delim = path.delimiter;
   const isWin = process.platform === 'win32';
@@ -2740,11 +2763,13 @@ class Compiler {
       cwd: rootDir, env: this.tex.env, timeout: 20000
     });
     const text = res.output || '';
-    const input = (text.match(/Input:(.+)/) || [])[1];
+    const input = (text.match(/^Input:(.+)/m) || [])[1];
     const line = Number((text.match(/Line:(\d+)/) || [])[1] || 0);
     const column = Number((text.match(/Column:(-?\d+)/) || [])[1] || 0);
     if (!input || !line) return { ok: false, error: text.slice(0, 400) || '未找到对应源码位置' };
-    return { ok: true, file: path.resolve(rootDir, input.trim()), line, column };
+    const file = await resolveSyncTeXInput(rootDir, input, res.file);
+    if (!file) return { ok: false, error: '找不到 SyncTeX 对应的源文件，请检查路径并重新编译。' };
+    return { ok: true, file, line, column };
   }
 
   /** Locate the best PDF+SyncTeX pair for a compiled job. */

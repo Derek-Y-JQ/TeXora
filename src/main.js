@@ -2663,6 +2663,8 @@ function colorizeLog(text) {
 async function gotoLocation({ file, line = 1, column = 1, flash = false } = {}) {
   if (file && file !== ctx.state.activePath) {
     await openDocument(file, { silent: true });
+    // The file did not open: its line number means nothing in the current one.
+    if (ctx.state.activePath !== file) return;
   }
   if (!ctx.state.activePath) return;
   ctx.editor.revealLine(line, column, flash);
