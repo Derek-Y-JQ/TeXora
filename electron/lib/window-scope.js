@@ -76,7 +76,11 @@ class WindowStore {
 function projectKey(root) {
   if (!root) return '';
   let full = path.resolve(root);
-  try { full = fs.realpathSync.native(full); } catch {}
+  // A path that does not exist yet is resolved through its nearest existing parent.
+  for (let dir = full; ; dir = path.dirname(dir)) {
+    try { full = path.join(fs.realpathSync.native(dir), path.relative(dir, full)); break; } catch {}
+    if (path.dirname(dir) === dir) break;
+  }
   return process.platform === 'linux' ? full : full.toLowerCase();
 }
 
