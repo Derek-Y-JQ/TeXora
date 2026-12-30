@@ -23,6 +23,7 @@
     "test:multi-window": "node scripts/test-window.cjs tests/electron-multi-window.cjs",
     "test:appearance": "node scripts/test-appearance.cjs",
     "test:editing": "node scripts/test-appearance.cjs tests/ui-202.mjs",
+    "test:packaged": "node scripts/test-packaged.cjs",
     "dist:mac": "npm run build && electron-builder --mac --publish never"
   },
   "devDependencies": {
@@ -54,6 +55,8 @@
     ],
     "asar": true,
     "compression": "maximum",
+    "afterPack": "./scripts/packaging-hooks.cjs",
+    "artifactBuildCompleted": "./scripts/packaging-hooks.cjs",
     "electronLanguages": [
       "en-US",
       "zh-CN",
@@ -139,7 +142,8 @@
       "artifactName": "TeXora-${version}-mac-${arch}.${ext}"
     },
     "dmg": {
-      "format": "ULFO"
+      "format": "ULFO",
+      "writeUpdateInfo": false
     }
   },
   "repository": {

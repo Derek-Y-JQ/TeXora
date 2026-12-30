@@ -194,6 +194,49 @@ async function testF13CompressionAndSchema(pkg) {
   );
 }
 
+async function testPackagingHooks(pkg) {
+  const { resolveFunction } = require('app-builder-lib/out/util/resolve');
+  const hooks = {};
+  for (const name of ['afterPack', 'artifactBuildCompleted']) {
+    hooks[name] = await resolveFunction(undefined, pkg.build[name], name, ROOT);
+    assert.equal(typeof hooks[name], 'function', `build.${name} must resolve to a hook`);
+  }
+  const base = path.join(ROOT, '.tmp', 'tests');
+  fs.mkdirSync(base, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(base, 'packaging-hooks-'));
+  try {
+    const libraries = ['d3dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll', 'libGLESv2.dll', 'vk_swiftshader.dll'];
+    for (const name of libraries) fs.writeFileSync(path.join(dir, name), name);
+    await hooks.afterPack({ electronPlatformName: 'darwin', appOutDir: dir });
+    assert.deepEqual(fs.readdirSync(dir).sort(), libraries, 'only Windows packages may lose libraries');
+    await hooks.afterPack({ electronPlatformName: 'win32', appOutDir: dir });
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['d3dcompiler_47.dll', 'libGLESv2.dll', 'vk_swiftshader.dll']);
+
+    const file = path.join(dir, 'TeXora.dmg');
+    for (const sign of [undefined, true]) {
+      fs.writeFileSync(file, 'lzfse');
+      const signed = [];
+      const run = (command, args) => {
+        assert.equal(command, 'hdiutil');
+        assert.equal(args[args.indexOf('-format') + 1], 'ULMO');
+        fs.writeFileSync(args[args.indexOf('-o') + 1], 'lzma');
+      };
+      // The signature must cover the converted image, not the one that electron-builder wrote.
+      const target = { options: { sign }, signDmg: async (p) => signed.push(fs.readFileSync(p, 'utf8')) };
+      await hooks.artifactBuildCompleted({ file, target }, run);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'lzma');
+      assert.deepEqual(signed, sign ? ['lzma'] : []);
+      assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.dmg')), ['TeXora.dmg']);
+    }
+    const exe = path.join(dir, 'TeXora.exe');
+    await hooks.artifactBuildCompleted({ file: exe, target: {} }, () => assert.fail('installers must be left alone'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  // The hook calls this electron-builder method, so an upgrade that renames it has to fail here.
+  assert.equal(typeof require('dmg-builder').DmgTarget.prototype.signDmg, 'function');
+}
+
 async function testF14MonacoSourceAndBundle(bundleDir) {
   // 1. Repo-wide static scan under src/ (skipping src/public/)
   const srcFiles = walkFiles(path.join(ROOT, 'src'), new Set([path.join(ROOT, 'src', 'public')]))
@@ -489,6 +532,7 @@ async function testF15KatexPluginAndAssets(bundleDir) {
   await testF11BuildFiles(pkg);
   await testF12ElectronLanguages(pkg);
   await testF13CompressionAndSchema(pkg);
+  await testPackagingHooks(pkg);
 
   const bundle = resolveBundleDir();
   try {
