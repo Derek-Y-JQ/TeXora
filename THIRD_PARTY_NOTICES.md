@@ -7,7 +7,7 @@ Each is distributed under its own license; this file is informational only.
 
 | Component | Version | License | Use |
 | --- | --- | --- | --- |
-| Electron | 38.8.6 | MIT | Desktop runtime (Chromium + Node.js) |
+| Electron | 45.8.3 | MIT | Desktop runtime (Chromium + Node.js) |
 | Chromium | bundled with Electron | BSD-3-Clause and others | Rendering engine |
 | Node.js | bundled with Electron | MIT | Main-process runtime |
 | KaTeX | 0.19.1 | MIT | Instant floating math previews |
