@@ -18,6 +18,8 @@ jobs:
       - run: npm run test:window
       - run: npm run test:appearance
       - run: npm run test:editing
+      - run: npx electron-builder --win dir --publish never
+      - run: npm run test:packaged -- release/win-unpacked/TeXora.exe
   macos:
     runs-on: macos-latest
     steps:
@@ -29,6 +31,17 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run dist:mac
+      - name: Check and launch the application in the disk image
+        run: |
+          disk=$(find release -maxdepth 1 -name "*-$(node -p process.arch).dmg")
+          ls -l release/*.dmg
+          hdiutil imageinfo -format "$disk" | grep -Fx ULMO
+          hdiutil verify "$disk"
+          mount="$RUNNER_TEMP/texora-mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$disk"
+          ditto "$mount/TeXora.app" "$RUNNER_TEMP/TeXora.app"
+          hdiutil detach "$mount"
+          npm run test:packaged -- "$RUNNER_TEMP/TeXora.app/Contents/MacOS/TeXora"
       - run: npm run test:electron
       - uses: actions/upload-artifact@v4
         with:
