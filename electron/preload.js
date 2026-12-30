@@ -122,6 +122,8 @@ const api = {
   showItemInFolder: (p) => invoke('app:showItemInFolder', p),
 
   window: {
+    create: () => invoke('window:new'),
+    openProject: (path) => invoke('window:openProject', path),
     minimize: () => invoke('window:minimize'),
     toggleMaximize: () => invoke('window:toggleMaximize'),
     close: () => invoke('window:close'),
@@ -152,6 +154,7 @@ const api = {
 
   project: {
     open: (path) => invoke('project:open', path),
+    focusOther: (path) => invoke('project:focusOther', path),
     info: () => invoke('project:info'),
     removeRecent: (path) => invoke('project:removeRecent', path),
     close: () => invoke('project:close'),

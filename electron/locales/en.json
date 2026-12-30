@@ -438,7 +438,6 @@
 "光标进入公式或悬浮时显示；输入即时更新，不插入行间占位": "Shown when the cursor enters or hovers over a formula; updates as you type without inserting a placeholder line",
 "全局查找": "Search in project",
 "全局系统提示词": "Global system prompt",
-"全局默认，可在工具栏临时切换": "Global default; can be switched temporarily from the toolbar",
 "全屏阅读 PDF": "Read PDF full screen",
 "全屏阅读 PDF (Shift+F11)": "Read PDF full screen (Shift+F11)",
 "全词匹配": "Match Whole Word",
@@ -1774,5 +1773,10 @@
 "（空文件）": "(empty file)",
 "（空环境）": "(empty environment)",
 "（约 {0}pt）": "(about {0}pt)",
-"，最新版本": "; latest version "
+"，最新版本": "; latest version ",
+"在新窗口打开项目…": "Open project in new window…",
+"新建窗口": "New window",
+"最近项目（Ctrl / ⌘ + 点击在新窗口打开）": "Recent projects (Ctrl / ⌘ + click for a new window)",
+"此 Overleaf 项目已在另一个窗口中打开": "This Overleaf project is already open in another window",
+"新窗口的默认引擎；每个窗口可在工具栏单独切换": "Default for new windows; each window can switch its own engine in the toolbar"
 }

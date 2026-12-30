@@ -153,7 +153,7 @@ export function createSettingsUI() {
       ${group('引擎与工具链')}
       <div class="setting-card">
         ${switchRow('build.autoEngine', '根据项目自动选择引擎', '打开项目时识别中文/ctex/fontspec：中文项目用 XeLaTeX，纯英文项目用 pdfLaTeX（尊重 % !TeX program）')}
-        ${selectRow('build.engine', '默认编译引擎', '全局默认，可在工具栏临时切换', [['xelatex', 'XeLaTeX（推荐，中文友好）'], ['pdflatex', 'pdfLaTeX'], ['lualatex', 'LuaLaTeX'], ['latex-dvipdfmx', 'LaTeX + dvipdfmx（DVI 转 PDF）'], ['latex-dvips', 'LaTeX + dvips + ps2pdf（PSTricks / EPS）'], ['latexmk', 'latexmk（自动多遍）']])}
+        ${selectRow('build.engine', '默认编译引擎', '新窗口的默认引擎；每个窗口可在工具栏单独切换', [['xelatex', 'XeLaTeX（推荐，中文友好）'], ['pdflatex', 'pdfLaTeX'], ['lualatex', 'LuaLaTeX'], ['latex-dvipdfmx', 'LaTeX + dvipdfmx（DVI 转 PDF）'], ['latex-dvips', 'LaTeX + dvips + ps2pdf（PSTricks / EPS）'], ['latexmk', 'latexmk（自动多遍）']])}
         ${selectRow('build.bibliography', '文献引擎', '自动模式根据 .bcf / .aux 及 % !BIB program 选择 Biber 或 BibTeX', [['auto', '自动识别（推荐）'], ['biber', 'Biber（biblatex）'], ['bibtex', 'BibTeX（传统）'], ['bibtex8', 'BibTeX8'], ['none', '禁用文献处理']])}
         ${selectRow('build.recipe', '编译方式', '自动模式识别项目中的 latexmkrc 与魔法注释。', [['auto', '自动（按引擎多遍编译）'], ['latexmk', 'latexmk 统一调度'], ['xelatex', '固定 XeLaTeX'], ['pdflatex', '固定 pdfLaTeX'], ['lualatex', '固定 LuaLaTeX'], ['latex-dvipdfmx', '固定 LaTeX + dvipdfmx'], ['latex-dvips', '固定 LaTeX + dvips + ps2pdf']])}
         ${selectRow('build.compileTarget', '编译目标文件', '项目存在多个独立 .tex 时决定编译哪一个', [['auto', '自动（当前文件独立可编译时编译当前，否则编主文档）'], ['root', '始终编译项目主文档'], ['active', '优先编译当前打开的文档']])}

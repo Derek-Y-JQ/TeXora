@@ -89,7 +89,8 @@ export default async function ({ evalJs, sleep, send, press, shot }) {
       if(wipeParked)break;
       await sleep(30);
     }
-    assert.ok(wipeParked,'parked wipe is fully outside the button');
+    const wipeState=wipeParked?'':await evalJs('(()=>{const b=document.querySelector("#btnBuild");return JSON.stringify({transform:getComputedStyle(b,"::before").transform,width:b.offsetWidth,hover:b.matches(":hover")})})()');
+    assert.ok(wipeParked,'parked wipe is fully outside the button '+wipeState);
     // Compiling: accent hatch that keeps moving.
     await evalJs('document.querySelector("#btnBuild").classList.add("busy")');
     assert.equal(await evalJs('getComputedStyle(document.querySelector("#btnBuild")).animationName'),'ef-hatch-run');

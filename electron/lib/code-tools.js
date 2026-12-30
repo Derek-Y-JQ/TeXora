@@ -253,6 +253,7 @@ function detectSpecialPackages(sourceText, rootDir = '') {
     outputDirSensitive: Array.from(outputDirSensitive)
   };
 }
+let runtimeSetup = null;
 class CodeTools {
   constructor({ tex, store, userData, project }) { Object.assign(this, { tex, store, userData, project }); this.pending = null; }
   packages(kind, backend) { return kind === 'algorithm' ? ['algorithms', 'algorithmicx'] : [backend === 'minted' ? 'minted' : 'listings']; }
@@ -286,7 +287,11 @@ class CodeTools {
     if (installed.code === 0 && fs.existsSync(local)) return local;
     throw Error('无法自动安装 Python。请安装 Python 3.10 或更高版本后重试。' + installed.output.slice(-500));
   }
-  async setupRuntime() {
+  // The runtime folder is shared by every window, so only one setup may run at a time.
+  setupRuntime() {
+    return runtimeSetup ||= this._setupRuntime().finally(() => { runtimeSetup = null; });
+  }
+  async _setupRuntime() {
     if (await this.executable('latexminted')) return;
     const folder = path.join(this.userData, 'code-runtime');
     const python = process.platform === 'win32' ? path.join(folder, 'Scripts', 'python.exe') : path.join(folder, 'bin', 'python');
