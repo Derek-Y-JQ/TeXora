@@ -5,7 +5,7 @@
  * TeX toolchain, keeps settings/history/state and supports screenshot capture
  * for automated visual verification.
  */
-const { app, BrowserWindow, ipcMain, protocol, net, screen, shell, dialog: electronDialog, clipboard, Menu, nativeTheme, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, net, screen, shell, dialog: electronDialog, clipboard, Menu, nativeImage, nativeTheme, safeStorage } = require('electron');
 const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
@@ -34,8 +34,9 @@ const {launchTargets,resolveOpenTarget}=require('./lib/open-target');
 
 const { registerProtocols } = require('./lib/protocols');
 const i18n = require('./lib/i18n');
+const { withLastFolder } = require('./lib/dialog-folder');
+const { readClipboardImage } = require('./lib/clipboard-image');
 // Electron's own modules are left untouched; dialogs and menus go through these translating wrappers.
-const dialog = i18n.wrapDialog(electronDialog);
 const DIST = path.join(__dirname, '..', 'dist');
 app.setName('TeXora');
 const isMac = process.platform === 'darwin';
@@ -131,6 +132,7 @@ protocol.registerSchemesAsPrivileged([
 
 // -------------------------------------------------------------------- services
 const store = new Store(USER_DATA);
+const dialog = withLastFolder(i18n.wrapDialog(electronDialog), store);
 i18n.setLanguage(store.get('general.language', 'zh-CN'));
 const tex = new TexEnv(store, USER_DATA);
 const ai = new AiService(store);
@@ -361,8 +363,8 @@ function createWindow(ctx) {
   const qs = query.toString();
   win.loadURL('app://texora/index.html' + (qs ? '?' + qs : ''));
 
-  win.webContents.on('console-message', (event, level, message, line, sourceId) => {
-    if (capture.enabled) console.log('[renderer]', level, message, line ? sourceId + ':' + line : '');
+  win.webContents.on('console-message', ({ level, message, lineNumber, sourceId }) => {
+    if (capture.enabled) console.log('[renderer]', level, message, lineNumber ? sourceId + ':' + lineNumber : '');
   });
   win.webContents.on('render-process-gone', (e, details) => console.error('[renderer-gone]', details));
 
@@ -407,7 +409,7 @@ function createWindow(ctx) {
     if (!url.startsWith('app://')) event.preventDefault();
   });
 
-  // clipboard images pasted as files (Electron handles clipboard.readImage via IPC)
+  // clipboard images pasted as files (read in the main process via IPC)
   win.webContents.on('before-input-event', (event, input) => {
     if (input.key === 'F12' && input.type === 'keyDown') {
       win.webContents.toggleDevTools();
@@ -1028,13 +1030,13 @@ handle('fs:moveInto', async (ctx, file, dir) => {
 
 // ------------------------------------------------------------------ clipboard
 handle('clipboard:readImage', async (ctx) => {
-  const img = clipboard.readImage();
-  if (!img || img.isEmpty()) return { ok: false, empty: true };
+  const img = await readClipboardImage(clipboard, nativeImage);
+  if (!img) return { ok: false, empty: true };
   const size = img.getSize();
   return { ok: true, dataUrl: img.toDataURL(), size };
 });
-handle('clipboard:writeText', async (ctx, text) => { clipboard.writeText(String(text ?? '')); return { ok: true }; });
-handle('clipboard:readText', async () => ({ ok: true, text: clipboard.readText() }));
+handle('clipboard:writeText', async (ctx, text) => { await clipboard.writeText(String(text ?? '')); return { ok: true }; });
+handle('clipboard:readText', async () => ({ ok: true, text: await clipboard.readText() }));
 
 // ---------------------------------------------------------------------- build
 handle('build:run', async (ctx, opts = {}) => ctx.compiler.build(opts));
